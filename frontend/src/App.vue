@@ -2,7 +2,10 @@
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
+import SegmentCoverage from './SegmentCoverage.vue'
+import RecognitionCoverage from './RecognitionCoverage.vue'
 const logs = ref([]), selected = ref(''), file = ref(null), source = ref('existing')
+const analysisMode = ref('raw')
 const job = ref(null), history = ref([]), error = ref(''), busy = ref(false)
 const historyTab = ref('completed'), selectedHistory = ref([]), historyMessage = ref(''), deleting = ref(false)
 const groups = [{id:'completed',label:'分析成功'}, {id:'partial',label:'部分识别'}, {id:'failed',label:'分析失败'}, {id:'active',label:'进行中'}]
@@ -11,12 +14,12 @@ const visibleHistory = computed(() => history.value.filter(item => groupOf(item)
 const allVisibleSelected = computed(() => visibleHistory.value.length > 0 && visibleHistory.value.every(item => selectedHistory.value.includes(item.id)))
 const analysisHtml = computed(() => DOMPurify.sanitize(marked.parse(job.value?.result?.agents?.presentation || job.value?.result?.agents?.analysis || ''), { FORBID_TAGS: ['img', 'style'] }))
 const originalAnalysisHtml = computed(() => DOMPurify.sanitize(marked.parse(job.value?.result?.agents?.analysis || ''), { FORBID_TAGS: ['img', 'style'] }))
-const settings = ref({provider:'openai', profiles:{ollama:{base_url:'http://127.0.0.1:11434',model:''},openai:{base_url:'https://api.openai.com/v1',model:''}}, redact:true, api_key:'', has_api_key:false})
+const settings = ref({provider:'openai', profiles:{ollama:{base_url:'http://127.0.0.1:11434',model:''},openai:{base_url:'https://api.openai.com/v1',model:''}}, redact:true, rewrite:false, api_key:'', has_api_key:false})
 const settingsMessage = ref(''), saving = ref(false), testing = ref(false), testMessage = ref('')
 const models = ref([]), loadingModels = ref(false), modelsMessage = ref('')
 let modelsRequestId = 0
 const savedSettings = ref('')
-const configSnapshot = () => JSON.stringify([settings.value.provider,settings.value.profiles,settings.value.redact])
+const configSnapshot = () => JSON.stringify([settings.value.provider,settings.value.profiles,settings.value.redact,settings.value.rewrite])
 const hasUnsavedSettings = computed(() => configSnapshot() !== savedSettings.value || !!settings.value.api_key)
 let timer
 const size = n => n >= 1048576 ? `${(n/1048576).toFixed(1)} MiB` : `${(n/1024).toFixed(1)} KiB`
@@ -43,7 +46,7 @@ async function deleteHistory(ids) {
 async function poll(id) {
   try {
     job.value = await api(`/api/analyses/${id}`)
-    if (['pending','running','recognizing','analyzing','rewriting'].includes(job.value.status)) timer = setTimeout(() => poll(id), 1000)
+    if (['pending','running','recognizing','analyzing','rewriting','backing_up'].includes(job.value.status)) timer = setTimeout(() => poll(id), 1000)
     else { busy.value = false; await refreshHistory() }
   } catch (e) { error.value = e.message; busy.value = false }
 }
@@ -54,8 +57,8 @@ async function start() {
   busy.value = true; job.value = null
   try {
     let task
-    if (source.value === 'existing') task = await api('/api/analyze', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:selected.value})})
-    else { const form = new FormData(); form.append('file', file.value); task = await api('/api/upload', {method:'POST', body:form}) }
+    if (source.value === 'existing') task = await api('/api/analyze', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:selected.value, mode:analysisMode.value})})
+    else { const form = new FormData(); form.append('file', file.value); form.append('mode', analysisMode.value); task = await api('/api/upload', {method:'POST', body:form}) }
     await poll(task.id)
   } catch (e) { error.value = e.message; busy.value = false }
 }
@@ -99,36 +102,48 @@ onUnmounted(() => clearTimeout(timer))
       <div class="intro"><div><p class="eyebrow">日志巡检</p><h1>让日志中的问题<br>更容易被看见。</h1><p class="lead">选择日志，使用两个 Agent 识别和分析异常。</p></div><div class="step-note"><span>分析流程</span><strong>识别 → 分析</strong><p>结果保存在本机。飞书通知尚未接入。</p></div></div>
       <section class="panel model-panel"><div class="section-title"><div><span class="number">01</span><h2>模型配置</h2></div><p>两个 Agent 使用同一配置</p></div>
         <div class="settings-grid"><div><label for="provider">接入方式</label><select id="provider" v-model="settings.provider" @change="changeProvider"><option value="openai">外部 OpenAI 兼容 API</option><option value="ollama">本机 Ollama</option></select></div><div><label for="base">服务地址</label><input id="base" v-model.trim="settings.profiles[settings.provider].base_url" placeholder="模型服务地址"></div><div><label for="model">模型名称</label><input id="model" v-model.trim="settings.profiles[settings.provider].model" :placeholder="settings.provider === 'ollama' ? '例如 qwen3.5:35b-a3b' : '选择或手动填写模型名称'"><div class="model-list-control"><select aria-label="可用模型" :disabled="!models.length" :value="models.includes(settings.profiles[settings.provider].model) ? settings.profiles[settings.provider].model : ''" @change="selectModel"><option value="">{{models.length ? '选择模型' : '请先获取模型'}}</option><option v-for="model in models" :key="model" :value="model">{{model}}</option></select><button class="secondary" type="button" :disabled="loadingModels || busy || saving || testing" @click="fetchModels">{{loadingModels ? '获取中…' : '获取模型'}}</button></div><p v-if="modelsMessage" class="hint" role="status">{{modelsMessage}}</p></div><div v-if="settings.provider==='openai'"><label for="key">API 密钥</label><input id="key" v-model="settings.api_key" type="password" :placeholder="settings.has_api_key ? '已保存，留空保持不变' : '按服务要求填写'"></div></div>
-        <label class="redact-choice"><input type="checkbox" v-model="settings.redact">发送给模型前脱敏</label><p class="hint">{{settings.redact ? '脱敏规则可能无法覆盖所有敏感信息。' : '已关闭脱敏，日志内容将发送给所选模型服务。'}} 远程 API 密钥以本机受限权限文件保存。切换接入方式不会覆盖另一套配置。</p><button class="secondary" :disabled="saving || busy || testing" @click="saveSettings">{{saving ? '保存中…' : '保存配置'}}</button> <button class="secondary" :disabled="saving || busy || testing" @click="testConnection">{{testing ? '测试中…' : '测试连接'}}</button><p class="hint">测试连接只发送简短测试文本，不发送日志；远程服务可能产生调用费用。</p><span v-if="settingsMessage" class="settings-message" role="status">{{settingsMessage}}</span><span v-if="testMessage" class="settings-message" role="status">{{testMessage}}</span>
+        <label class="redact-choice"><input type="checkbox" v-model="settings.redact">发送给模型前脱敏</label><label class="redact-choice"><input type="checkbox" v-model="settings.rewrite">额外调用模型整理表达（增加耗时，默认关闭）</label><p class="hint">{{settings.redact ? '脱敏规则可能无法覆盖所有敏感信息。' : '已关闭脱敏，日志内容将发送给所选模型服务。'}} 远程 API 密钥以本机受限权限文件保存。切换接入方式不会覆盖另一套配置。</p><button class="secondary" :disabled="saving || busy || testing" @click="saveSettings">{{saving ? '保存中…' : '保存配置'}}</button> <button class="secondary" :disabled="saving || busy || testing" @click="testConnection">{{testing ? '测试中…' : '测试连接'}}</button><p class="hint">测试连接只发送简短测试文本，不发送日志；远程服务可能产生调用费用。</p><span v-if="settingsMessage" class="settings-message" role="status">{{settingsMessage}}</span><span v-if="testMessage" class="settings-message" role="status">{{testMessage}}</span>
       </section>
       <div class="layout">
         <section class="panel input-panel"><div class="section-title"><div><span class="number">02</span><h2>选择日志</h2></div><p>每次分析一份文件</p></div>
           <div class="tabs"><button :class="{active:source==='existing'}" @click="source='existing'">现有日志</button><button :class="{active:source==='upload'}" @click="source='upload'">上传文件</button></div>
           <div v-if="source==='existing'"><label for="log">选择 predict 目录中的日志</label><select id="log" v-model="selected"><option v-if="!logs.length" value="">未找到日志</option><option v-for="item in logs" :key="item.name" :value="item.name">{{item.name}}　·　{{size(item.size)}}</option></select><p class="hint">直接读取原始文件，不修改文件内容。</p></div>
           <div v-else><label for="file">选择 .log 或 .txt 文件</label><input id="file" type="file" accept=".log,.txt,text/plain" @change="file=$event.target.files[0]"><p class="hint">上传后在本机分析，最大支持 300 MiB。</p></div>
+          <label for="analysis-mode">分析方式</label>
+          <select id="analysis-mode" v-model="analysisMode" :disabled="busy">
+            <option value="raw">逐段分析原文</option>
+            <option value="summary">大日志摘要分析</option>
+          </select>
+          <p v-if="analysisMode==='summary'" class="hint">本机通读全文件，模型查看每组摘要和代表原文。聚合可能省略单条记录的细节。</p>
           <button class="primary" :disabled="busy" @click="start">{{busy ? '正在分析…' : '开始分析'}}</button><p v-if="error" class="error" role="alert">{{error}}</p>
         </section>
         <section class="panel result-panel"><div class="section-title"><div><span class="number">03</span><h2>分析结果</h2></div><p v-if="job">{{job.filename}}</p></div>
           <div v-if="!job" class="empty"><div class="empty-icon">⌁</div><strong>选择日志，开始第一次分析</strong><p>完成后将在这里显示异常统计与日志片段。</p></div>
-          <div v-else-if="['pending','running','recognizing','analyzing','rewriting'].includes(job.status)" class="empty"><div class="spinner"></div><strong>{{job.status==='recognizing' ? '异常识别 Agent 正在识别' : job.status==='analyzing' ? '问题分析 Agent 正在分析' : job.status==='rewriting' ? '正在整理分析结果' : '正在扫描日志'}}</strong><p v-if="job.result?.recognition_progress">识别覆盖：{{size(job.result.recognition_progress.processed_bytes)}} / {{size(job.result.recognition_progress.total_bytes)}}，{{job.result.recognition_progress.chunks}} 个片段</p><p>大文件可能需要一些时间，请保持页面打开。</p></div>
-          <div v-else-if="job.status==='failed'"><strong>分析未完成</strong><p class="error">{{job.error}}</p><p v-if="job.result?.recognition_progress">识别覆盖：{{size(job.result.recognition_progress.processed_bytes)}} / {{size(job.result.recognition_progress.total_bytes)}}；问题分析未完成，结果不能代表完整日志。</p><details v-if="job.result?.recognition_progress?.findings?.length" class="result-details"><summary>查看已识别的发现（{{job.result.recognition_progress.findings.length}} 条）</summary><div v-for="(finding, index) in job.result.recognition_progress.findings" :key="index" class="example"><strong>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · {{finding.evidence_verified ? '证据与输入片段匹配' : '证据待核查'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span></p><pre>{{finding.evidence}}</pre></div></details></div>
-          <div v-else-if="job.result"><div class="result-meta">{{job.status==='partial' ? '部分识别，未覆盖全部日志' : job.result.agents ? '两个 Agent 已完成' : '规则扫描记录'}} <span>{{job.elapsed}} 秒</span></div><div class="metrics"><div><span>日志记录</span><strong>{{job.result.counts.records.toLocaleString()}}</strong></div><div><span>错误记录</span><strong>{{job.result.counts.error.toLocaleString()}}</strong></div><div><span>警告记录</span><strong>{{job.result.counts.warning.toLocaleString()}}</strong></div></div><p class="hint">规则统计可能重叠；本地展示的片段可能含敏感信息。</p>
+          <div v-else-if="['pending','running','recognizing','analyzing','rewriting','backing_up'].includes(job.status)" class="empty"><div class="spinner"></div><strong>{{job.status==='recognizing' ? '异常识别 Agent 正在识别' : job.status==='analyzing' ? '问题分析 Agent 正在分析' : job.status==='rewriting' ? '正在整理分析结果' : job.status==='backing_up' ? '正在备份异常证据' : '正在扫描日志'}}</strong><RecognitionCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" :format-size="size" /><p>大文件可能需要一些时间，请保持页面打开。</p></div>
+          <div v-else-if="job.status==='failed'"><strong>{{job.result?.failure_stage === 'backing_up' ? '异常证据备份未完成' : '分析未完成'}}</strong><p class="error">{{job.error}}</p><details v-if="job.result?.agents?.analysis" class="result-details"><summary>查看已完成的问题分析</summary><div class="analysis-markdown" v-html="originalAnalysisHtml"></div></details><RecognitionCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" :format-size="size" /><details v-if="job.result?.recognition_progress?.findings?.length" class="result-details"><summary>查看已识别的发现（{{job.result.recognition_progress.findings.length}} 条）</summary><div v-for="(finding, index) in job.result.recognition_progress.findings" :key="index" class="example"><strong><span v-if="finding.id">{{finding.id}} · </span>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div></details><SegmentCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" /></div>
+          <div v-else-if="job.result"><div class="result-meta">{{job.status==='partial' ? '部分识别，未覆盖全部日志' : job.result.agents?.recognition.mode === 'summary' ? '摘要分析已完成' : job.result.agents ? '分析已完成' : '规则扫描记录'}} <span>{{job.elapsed}} 秒</span></div><div class="metrics"><div><span>日志记录</span><strong>{{job.result.counts.records.toLocaleString()}}</strong></div><div><span>错误记录</span><strong>{{job.result.counts.error.toLocaleString()}}</strong></div><div><span>警告记录</span><strong>{{job.result.counts.warning.toLocaleString()}}</strong></div></div><p class="hint">规则统计可能重叠；本地展示的片段可能含敏感信息。</p>
             <template v-if="job.result.agents">
-              <p class="hint">模型识别覆盖：{{size(job.result.agents.recognition.processed_bytes)}} / {{size(job.result.agents.recognition.total_bytes)}}<span v-if="!job.result.agents.recognition.complete">，剩余日志未识别</span>。</p>
+              <RecognitionCoverage :recognition="job.result.agents.recognition" :format-size="size" />
+              <p v-if="job.result.evidence_backup?.status === 'completed'" class="hint">已备份 {{job.result.evidence_backup.records}} 条原始证据记录。<a :href="`/api/analyses/${job.id}/evidence`">下载证据 ZIP</a>（包含原文）</p>
+              <p v-else-if="job.result.evidence_backup?.status === 'empty'" class="hint">模型没有提供需备份的证据。</p>
               <p v-if="job.result.agents.recognition.note" class="error">{{job.result.agents.recognition.note}}</p>
+              <SegmentCoverage :recognition="job.result.agents.recognition" />
               <h3>问题分析 Agent <span v-if="job.result.agents.analysis_elapsed != null">· {{job.result.agents.analysis_elapsed}} 秒</span></h3>
               <p v-if="job.result.agents.presentation_status === 'failed' || job.result.agents.presentation_status === 'skipped'" class="hint">表达优化未完成，当前显示原始分析结果。</p>
               <p v-if="job.result.agents.presentation" class="hint">以下内容由模型整理，请结合原始分析和日志核查。</p>
-              <div class="analysis-markdown" v-html="analysisHtml"></div>
+              <p v-if="job.result.agents.not_analyzed_findings" class="hint">本次详细分析未覆盖全部线索，另 {{job.result.agents.not_analyzed_findings}} 条可在识别结果中查看。</p>
+              <div v-if="job.result.agents.brief?.length"><h3>建议先查这些问题</h3><div v-for="item in job.result.agents.brief" :key="item.id" class="example"><strong>{{item.id}} · {{item.summary}}</strong><p>先做：{{item.next_step}}</p><p class="hint">原因与影响仍需核查，证据见识别结果。</p></div></div>
+              <details><summary>查看完整问题分析和下一步操作</summary><div class="analysis-markdown" v-html="analysisHtml"></div></details>
+              <details v-if="job.result.agents.raw_analysis"><summary>查看模型原始返回</summary><pre>{{job.result.agents.raw_analysis}}</pre></details>
               <details v-if="job.result.agents.presentation" class="result-details">
                 <summary>查看原始分析结果</summary>
                 <div class="analysis-markdown" v-html="originalAnalysisHtml"></div>
               </details>
               <details class="result-details">
                 <summary>查看异常识别 Agent 的发现（{{job.result.agents.recognition.findings.length}} 条）</summary>
-                <p class="hint">模型已识别 {{size(job.result.agents.recognition.processed_bytes)}} / {{size(job.result.agents.recognition.total_bytes)}}，共 {{job.result.agents.recognition.chunks}} 个片段。<span v-if="job.result.agents.recognition.elapsed != null">识别耗时 {{job.result.agents.recognition.elapsed}} 秒。</span><span v-if="job.result.agents.recognition.note">{{job.result.agents.recognition.note}}。</span><span v-if="job.result.agents.recognition.omitted_findings">另有 {{job.result.agents.recognition.omitted_findings}} 条识别结果未纳入后续分析。</span></p>
+                <p class="hint"><span v-if="job.result.agents.recognition.elapsed != null">识别耗时 {{job.result.agents.recognition.elapsed}} 秒。</span><span v-if="job.result.agents.recognition.note">{{job.result.agents.recognition.note}}。</span><span v-if="job.result.agents.recognition.omitted_findings">另有 {{job.result.agents.recognition.omitted_findings}} 条识别结果未纳入后续分析。</span></p>
                 <p v-if="!job.result.agents.recognition.findings.length" class="hint">已处理范围内未识别到异常。</p>
-                <div v-for="(finding, index) in job.result.agents.recognition.findings" :key="index" class="example"><strong>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · 片段 {{finding.chunk}} · {{finding.evidence_verified ? '证据与输入片段匹配' : '证据待核查'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span><span v-if="finding.occurrences > 1"> · 相同摘要 {{finding.occurrences}} 条</span></p><pre>{{finding.evidence}}</pre></div>
+                <div v-for="(finding, index) in job.result.agents.recognition.findings" :key="index" class="example"><strong><span v-if="finding.id">{{finding.id}} · </span>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · {{job.result.agents.recognition.mode === 'summary' ? '摘要批次' : '片段'}} {{finding.chunk}} · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span><span v-if="finding.error_record_count > 0"> · 引用的报错记录 {{finding.error_record_count}} 条</span><span v-if="finding.occurrences > 1"> · 引用原始记录 {{finding.occurrences}} 条</span><span v-if="finding.represented_records > finding.occurrences"> · 所引摘要组含 {{finding.represented_records.toLocaleString()}} 条日志</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div>
               </details>
             </template>
             <details class="result-details">

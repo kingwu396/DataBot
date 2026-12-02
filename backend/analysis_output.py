@@ -1,0 +1,55 @@
+"""Validate concise model advice and render it with program-owned evidence."""
+import re
+
+
+def clean(value, maximum):
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeError('问题分析 Agent 返回的内容格式不正确')
+    return value.strip()[:maximum]
+
+
+def validate_report(value, findings):
+    issues = value.get('issues')
+    expected = {item['id'] for item in findings}
+    if not isinstance(issues, list) or len(issues) != len(expected):
+        raise RuntimeError('问题分析 Agent 未覆盖要求分析的问题')
+    seen = set()
+    result = []
+    for issue in issues:
+        if not isinstance(issue, dict) or issue.get('finding_id') not in expected or issue['finding_id'] in seen:
+            raise RuntimeError('问题分析 Agent 返回的问题编号无效')
+        seen.add(issue['finding_id'])
+        result.append({'finding_id': issue['finding_id'], 'possible_cause': clean(issue.get('possible_cause'), 120),
+                       'next_step': clean(issue.get('next_step'), 160)})
+    order = {item['id']: index for index, item in enumerate(findings)}
+    return {'issues': sorted(result, key=lambda item: order[item['finding_id']])}
+
+
+def escape(text):
+    return re.sub(r'([\\`*_{}\[\]<>#!|])', r'\\\1', str(text)).replace('\n', ' ')
+
+
+def render_report(report, findings, complete, *, summary=False):
+    by_id = {item['id']: item for item in findings}
+    if summary:
+        coverage = '模型已处理全部摘要批次，结论基于聚合信息和代表原文。' if complete else '部分摘要批次未完成，结论仅基于已处理的摘要及代表原文。'
+    else:
+        coverage = '日志识别已完整覆盖。' if complete else '仍有日志未识别，不能判断整体正常。'
+    lines = [coverage]
+    if not findings:
+        return lines[0] + '\n\n已处理范围内未发现异常线索；这不代表业务一定正常。'
+    lines.append('先查看明确错误，再核查待确认线索；证据可定位不代表原因和影响已经证实。')
+    for issue in report['issues']:
+        finding = by_id[issue['finding_id']]
+        lines.extend(['', f"### {escape(finding['id'])} · {escape(finding['kind'])}", escape(finding['summary']),
+                      f"- 日志证据：第 {', '.join(map(str, finding['lines'][:8]))} 行（完整引用见下方识别结果）"])
+        if finding.get('error_record_count'):
+            lines.append(f"- 引用的报错记录：{finding['error_record_count']} 条")
+        for count in finding.get('verified_counts', []):
+            lines.append(f"- 本机核对的{escape(count['metric'])}：{count['zero']:,} 条为 0，{count['positive']:,} 条大于 0。")
+        if finding.get('review_status'):
+            lines.append(f"- 原文复核：{escape(finding['review_status'])}。")
+        lines.extend(['- 业务影响：待确认。',
+                      '- 待确认原因：' + escape(issue['possible_cause']),
+                      '- 先做这一步：' + escape(issue['next_step'])])
+    return '\n'.join(lines)

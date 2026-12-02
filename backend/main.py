@@ -8,12 +8,18 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from model_agents import call_model, list_models, run_agents, validate_base_url
+from evidence import ERROR_LEVELS, LEVEL
+from evidence_backup import backup_evidence
+from log_preview import source_identity
+from model_agents import TOTAL_SECONDS, call_model, list_models, run_agents, validate_base_url
+from summary_agents import run_summary
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = ROOT / "predict"
@@ -23,7 +29,6 @@ DB_PATH = DATA_DIR / "databot.sqlite3"
 SECRET_PATH = DATA_DIR / "model_api_key"
 MAX_UPLOAD = 300 * 1024 * 1024
 LOG_START = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}")
-LEVEL = re.compile(r"\]\s*(INFO|WARNING|WARN|ERROR|CRITICAL|FATAL)\b", re.I)
 TRACEBACK = re.compile(r"Traceback \(most recent call last\):")
 EXCEPTION = re.compile(r"\b([A-Za-z_][\w.]*(?:Error|Exception))\b")
 
@@ -40,7 +45,17 @@ async def lifespan(_app):
             id TEXT PRIMARY KEY, filename TEXT NOT NULL, status TEXT NOT NULL,
             created_at TEXT NOT NULL, elapsed REAL, result TEXT, error TEXT)""")
         db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        db.execute("UPDATE analyses SET status='failed', error='服务重启，任务未完成' WHERE status IN ('pending', 'running', 'recognizing', 'analyzing', 'rewriting')")
+        for row in db.execute("SELECT id, result FROM analyses WHERE status IN ('pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up') AND result IS NOT NULL").fetchall():
+            try:
+                result = json.loads(row['result'])
+                progress = result.get('recognition_progress') or {}
+                for segment in progress.get('segments', []):
+                    if segment.get('status') == 'running':
+                        segment.update(status='interrupted', error='服务重启，片段结果未返回')
+                db.execute('UPDATE analyses SET result=? WHERE id=?', (json.dumps(result, ensure_ascii=False), row['id']))
+            except (TypeError, ValueError, AttributeError):
+                pass
+        db.execute("UPDATE analyses SET status='failed', error='服务重启，任务未完成' WHERE status IN ('pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up')")
     yield
 
 
@@ -52,7 +67,7 @@ def update(job_id, **fields):
         db.execute(f"UPDATE analyses SET {', '.join(f'{key} = ?' for key in fields)} WHERE id = ?", (*fields.values(), job_id))
 
 
-def scan_log(path):
+def scan_log(path, deadline=None):
     """Stream records; only counts and short, locally displayed examples are retained."""
     counts = {"records": 0, "error": 0, "warning": 0, "traceback": 0}
     examples = []
@@ -69,14 +84,14 @@ def scan_log(path):
         level = match.group(1).upper() if match else ""
         text = "".join(record)
         trace = bool(TRACEBACK.search(text))
-        if level in ("ERROR", "CRITICAL", "FATAL"):
+        if level in ERROR_LEVELS:
             counts["error"] += 1
         elif level in ("WARNING", "WARN"):
             counts["warning"] += 1
         if trace:
             counts["traceback"] += 1
-        if (level in ("ERROR", "CRITICAL", "FATAL", "WARNING", "WARN") or trace) and len(examples) < 10:
-            kind = "错误" if level in ("ERROR", "CRITICAL", "FATAL") or trace else "警告"
+        if (level in ERROR_LEVELS or level in ("WARNING", "WARN") or trace) and len(examples) < 10:
+            kind = "错误" if level in ERROR_LEVELS or trace else "警告"
             exc = EXCEPTION.search(text)
             examples.append({"line": record_line, "type": kind, "exception": exc.group(1) if exc else None,
                              "excerpt": text[:1200], "truncated": len(text) > 1200 or truncated})
@@ -86,6 +101,8 @@ def scan_log(path):
     record_line = 1
     with path.open("r", encoding="utf-8", errors="replace") as source:
         for line_no, line in enumerate(source, 1):
+            if deadline is not None and line_no % 4096 == 0 and time.monotonic() >= deadline:
+                raise RuntimeError('达到任务时间限制，规则扫描未完成')
             if LOG_START.match(line) and record:
                 flush()
                 record_line = line_no
@@ -104,10 +121,13 @@ def scan_log(path):
 
 def process(job_id, path, delete_after, config):
     start = time.monotonic()
+    deadline = start + TOTAL_SECONDS
     result = {}
     try:
         update(job_id, status="running")
-        result = scan_log(path)
+        identity = source_identity(path)
+        result = scan_log(path, deadline)
+        result['scan_elapsed'] = round(time.monotonic() - start, 2)
         result['note'] = '规则扫描仅作辅助；两个 Agent 的分析状态见下方。'
         update(job_id, result=json.dumps(result, ensure_ascii=False))
 
@@ -116,8 +136,22 @@ def process(job_id, path, delete_after, config):
             result['recognition_progress'] = details
             update(job_id, status=stage, elapsed=round(time.monotonic() - start, 2), result=json.dumps(result, ensure_ascii=False))
 
-        agents = run_agents(path, config, report, start)
+        def report_local(overview):
+            result['local_summary'] = {key: value for key, value in overview.items() if key != 'source'}
+
+        if config.get('mode') == 'summary':
+            with TemporaryDirectory(dir=DATA_DIR, prefix='summary_') as directory:
+                agents = run_summary(path, config, report, start, Path(directory) / 'index', report_local)
+        else:
+            agents = run_agents(path, config, report, start)
         result['agents'] = agents
+        report('backing_up', agents['recognition'])
+        if source_identity(path) != identity:
+            raise RuntimeError('分析期间源文件发生变化，无法确认分析和证据')
+        findings = [item for segment in agents['recognition']['segments'] for item in segment['findings']]
+        result['evidence_backup'] = backup_evidence(path, DATA_DIR / 'evidence' / f'{job_id}.zip', findings, deadline, identity)
+        if time.monotonic() >= deadline:
+            raise RuntimeError('达到 10 分钟时间限制，分析任务未按时完成')
         result['agent_stage'] = 'completed' if agents['recognition']['complete'] else 'partial'
         status = 'completed' if agents['recognition']['complete'] else 'partial'
         update(job_id, status=status, elapsed=round(time.monotonic() - start, 2), result=json.dumps(result, ensure_ascii=False))
@@ -126,9 +160,11 @@ def process(job_id, path, delete_after, config):
             message = str(exc)
         else:
             message = f"处理失败：{type(exc).__name__}"
+        result['failure_stage'] = result.get('agent_stage', 'running')
+        if result['failure_stage'] == 'backing_up' and 'evidence_backup' not in result:
+            result['evidence_backup'] = {'status': 'failed', 'error': message}
         result['agent_stage'] = 'failed'
-        update(job_id, result=json.dumps(result, ensure_ascii=False))
-        update(job_id, status="failed", elapsed=round(time.monotonic() - start, 2), error=message)
+        update(job_id, result=json.dumps(result, ensure_ascii=False), status="failed", elapsed=round(time.monotonic() - start, 2), error=message)
     finally:
         if delete_after:
             path.unlink(missing_ok=True)
@@ -142,8 +178,12 @@ def new_job(filename):
     return job_id
 
 
+AnalysisMode = Literal['raw', 'summary']
+
+
 class AnalyzeRequest(BaseModel):
     filename: str
+    mode: AnalysisMode = 'raw'
 
 
 class DeleteAnalysesRequest(BaseModel):
@@ -159,6 +199,7 @@ class ModelSettings(BaseModel):
     provider: str
     profiles: dict[str, ModelProfile]
     redact: bool = True
+    rewrite: bool = False
     api_key: str | None = None
     clear_api_key: bool = False
 
@@ -170,7 +211,7 @@ class ModelsRequest(BaseModel):
 
 
 def default_settings():
-    return {'provider': 'openai', 'redact': True, 'profiles': {
+    return {'provider': 'openai', 'redact': True, 'rewrite': False, 'profiles': {
         'ollama': {'base_url': 'http://127.0.0.1:11434', 'model': ''},
         'openai': {'base_url': 'https://api.openai.com/v1', 'model': ''},
     }}
@@ -196,13 +237,14 @@ def load_settings():
             defaults['profiles'][provider].update(saved['profiles'][provider])
     defaults['provider'] = saved.get('provider', defaults['provider'])
     defaults['redact'] = saved.get('redact', True)
+    defaults['rewrite'] = saved.get('rewrite', False)
     return defaults
 
 
 def task_settings():
     saved = load_settings()
     provider = saved['provider']
-    config = {'provider': provider, 'redact': saved['redact'], **saved['profiles'][provider]}
+    config = {'provider': provider, 'redact': saved['redact'], 'rewrite': saved.get('rewrite', False), **saved['profiles'][provider]}
     if not config.get('model'):
         raise HTTPException(400, '请先保存模型配置')
     if config['provider'] == 'openai' and SECRET_PATH.exists():
@@ -230,7 +272,7 @@ def save_settings(settings: ModelSettings):
         profiles[provider] = {'base_url': base_url, 'model': profile.model.strip()}
     if not profiles[settings.provider]['base_url'] or not profiles[settings.provider]['model']:
         raise HTTPException(400, '请填写当前模型的服务地址和模型名称')
-    config = {'provider': settings.provider, 'profiles': profiles, 'redact': settings.redact}
+    config = {'provider': settings.provider, 'profiles': profiles, 'redact': settings.redact, 'rewrite': settings.rewrite}
     if settings.clear_api_key:
         SECRET_PATH.unlink(missing_ok=True)
     if settings.api_key:
@@ -279,7 +321,7 @@ def list_logs():
 
 @app.post("/api/analyze", status_code=202)
 async def analyze(request: AnalyzeRequest):
-    config = task_settings()
+    config = {**task_settings(), 'mode': request.mode}
     name = request.filename
     path = LOG_DIR / name
     if Path(name).name != name or not name.endswith(".log") or path.is_symlink() or not path.is_file() or path.resolve().parent != LOG_DIR.resolve():
@@ -290,8 +332,8 @@ async def analyze(request: AnalyzeRequest):
 
 
 @app.post("/api/upload", status_code=202)
-async def upload(file: UploadFile = File(...)):
-    config = task_settings()
+async def upload(file: UploadFile = File(...), mode: Annotated[AnalysisMode, Form()] = 'raw'):
+    config = {**task_settings(), 'mode': mode}
     name = Path(file.filename or "").name
     if not name.lower().endswith((".log", ".txt")):
         raise HTTPException(400, "请选择 .log 或 .txt 文件")
@@ -350,3 +392,13 @@ def get_analysis(job_id: str):
     if not row:
         raise HTTPException(404, "分析任务不存在")
     return serialize(row)
+
+
+@app.get('/api/analyses/{job_id}/evidence')
+def download_evidence(job_id: str):
+    row = get_analysis(job_id)
+    backup = (row['result'] or {}).get('evidence_backup', {})
+    path = DATA_DIR / 'evidence' / f'{row["id"]}.zip'
+    if backup.get('status') != 'completed' or not path.is_file():
+        raise HTTPException(404, '该记录没有已完成的证据备份')
+    return FileResponse(path, media_type='application/zip', filename=f'databot-evidence-{job_id}.zip')
