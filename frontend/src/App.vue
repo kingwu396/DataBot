@@ -6,6 +6,7 @@ import SegmentCoverage from './SegmentCoverage.vue'
 import RecognitionCoverage from './RecognitionCoverage.vue'
 const logs = ref([]), selected = ref(''), file = ref(null), source = ref('existing')
 const analysisMode = ref('raw')
+const incremental = ref(false)
 const job = ref(null), history = ref([]), error = ref(''), busy = ref(false)
 const historyTab = ref('completed'), selectedHistory = ref([]), historyMessage = ref(''), deleting = ref(false)
 const groups = [{id:'completed',label:'分析成功'}, {id:'partial',label:'部分识别'}, {id:'failed',label:'分析失败'}, {id:'active',label:'进行中'}]
@@ -57,7 +58,7 @@ async function start() {
   busy.value = true; job.value = null
   try {
     let task
-    if (source.value === 'existing') task = await api('/api/analyze', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:selected.value, mode:analysisMode.value})})
+    if (source.value === 'existing') task = await api('/api/analyze', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:selected.value, mode:analysisMode.value, incremental:incremental.value})})
     else { const form = new FormData(); form.append('file', file.value); form.append('mode', analysisMode.value); task = await api('/api/upload', {method:'POST', body:form}) }
     await poll(task.id)
   } catch (e) { error.value = e.message; busy.value = false }
@@ -114,11 +115,19 @@ onUnmounted(() => clearTimeout(timer))
             <option value="raw">逐段分析原文</option>
             <option value="summary">大日志摘要分析</option>
           </select>
-          <p v-if="analysisMode==='summary'" class="hint">本机通读全文件，模型查看每组摘要和代表原文。聚合可能省略单条记录的细节。</p>
-          <button class="primary" :disabled="busy" @click="start">{{busy ? '正在分析…' : '开始分析'}}</button><p v-if="error" class="error" role="alert">{{error}}</p>
+          <p v-if="analysisMode==='summary'" class="hint">本机读取本轮日志，模型查看每组摘要和代表原文。聚合可能省略单条记录的细节。</p>
+          <label v-if="source==='existing'" class="redact-choice"><input type="checkbox" v-model="incremental" :disabled="busy">增量巡检</label>
+          <p v-if="source==='existing' && incremental" class="hint">首次从头读取，之后处理新增日志。失败的范围会在下次完整重跑。</p>
+          <button class="primary" :disabled="busy" @click="start">{{busy ? '正在分析…' : source==='existing' && incremental ? '开始巡检' : '开始分析'}}</button><p v-if="error" class="error" role="alert">{{error}}</p>
         </section>
         <section class="panel result-panel"><div class="section-title"><div><span class="number">03</span><h2>分析结果</h2></div><p v-if="job">{{job.filename}}</p></div>
+          <div v-if="job?.result?.inspection" class="hint">
+            <p v-if="job.result.inspection.reset_reason">{{job.result.inspection.reset_reason}}，本轮从文件开头读取。</p>
+            <p v-if="!job.result.inspection.no_new_data">{{job.result.inspection.retry ? '重试范围' : '本轮增量范围'}}为原文第 {{job.result.inspection.first_line.toLocaleString()}}～{{job.result.inspection.last_line.toLocaleString()}} 行。<span v-if="['partial', 'failed'].includes(job.status)">读取位置已保留。</span></p>
+            <p v-if="job.status==='failed' && job.result.evidence_backup?.status==='completed'"><a :href="`/api/analyses/${job.id}/evidence`">下载已备份的原文证据 ZIP</a></p>
+          </div>
           <div v-if="!job" class="empty"><div class="empty-icon">⌁</div><strong>选择日志，开始第一次分析</strong><p>完成后将在这里显示异常统计与日志片段。</p></div>
+          <div v-else-if="job.result?.inspection?.no_new_data" class="empty"><strong>暂无新增完整日志行</strong><p>下一次巡检会从已记录的位置继续。</p></div>
           <div v-else-if="['pending','running','recognizing','analyzing','rewriting','backing_up'].includes(job.status)" class="empty"><div class="spinner"></div><strong>{{job.status==='recognizing' ? '异常识别 Agent 正在识别' : job.status==='analyzing' ? '问题分析 Agent 正在分析' : job.status==='rewriting' ? '正在整理分析结果' : job.status==='backing_up' ? '正在备份异常证据' : '正在扫描日志'}}</strong><RecognitionCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" :format-size="size" /><p>大文件可能需要一些时间，请保持页面打开。</p></div>
           <div v-else-if="job.status==='failed'"><strong>{{job.result?.failure_stage === 'backing_up' ? '异常证据备份未完成' : '分析未完成'}}</strong><p class="error">{{job.error}}</p><details v-if="job.result?.agents?.analysis" class="result-details"><summary>查看已完成的问题分析</summary><div class="analysis-markdown" v-html="originalAnalysisHtml"></div></details><RecognitionCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" :format-size="size" /><details v-if="job.result?.recognition_progress?.findings?.length" class="result-details"><summary>查看已识别的发现（{{job.result.recognition_progress.findings.length}} 条）</summary><div v-for="(finding, index) in job.result.recognition_progress.findings" :key="index" class="example"><strong><span v-if="finding.id">{{finding.id}} · </span>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div></details><SegmentCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" /></div>
           <div v-else-if="job.result"><div class="result-meta">{{job.status==='partial' ? '部分识别，未覆盖全部日志' : job.result.agents?.recognition.mode === 'summary' ? '摘要分析已完成' : job.result.agents ? '分析已完成' : '规则扫描记录'}} <span>{{job.elapsed}} 秒</span></div><div class="metrics"><div><span>日志记录</span><strong>{{job.result.counts.records.toLocaleString()}}</strong></div><div><span>错误记录</span><strong>{{job.result.counts.error.toLocaleString()}}</strong></div><div><span>警告记录</span><strong>{{job.result.counts.warning.toLocaleString()}}</strong></div></div><p class="hint">规则统计可能重叠；本地展示的片段可能含敏感信息。</p>

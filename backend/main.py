@@ -6,6 +6,7 @@ import re
 import sqlite3
 import time
 from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -17,6 +18,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from evidence import ERROR_LEVELS, LEVEL
 from evidence_backup import backup_evidence
+from incremental import Snapshot, original_coordinates, snapshot, verify
 from log_preview import source_identity
 from model_agents import TOTAL_SECONDS, call_model, list_models, run_agents, validate_base_url
 from summary_agents import run_summary
@@ -45,6 +47,8 @@ async def lifespan(_app):
             id TEXT PRIMARY KEY, filename TEXT NOT NULL, status TEXT NOT NULL,
             created_at TEXT NOT NULL, elapsed REAL, result TEXT, error TEXT)""")
         db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execute("""CREATE TABLE IF NOT EXISTS inspection_checkpoints (
+            filename TEXT PRIMARY KEY, state TEXT NOT NULL, active_job TEXT)""")
         for row in db.execute("SELECT id, result FROM analyses WHERE status IN ('pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up') AND result IS NOT NULL").fetchall():
             try:
                 result = json.loads(row['result'])
@@ -56,6 +60,7 @@ async def lifespan(_app):
             except (TypeError, ValueError, AttributeError):
                 pass
         db.execute("UPDATE analyses SET status='failed', error='服务重启，任务未完成' WHERE status IN ('pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up')")
+        db.execute('UPDATE inspection_checkpoints SET active_job=NULL WHERE active_job IS NOT NULL')
     yield
 
 
@@ -119,26 +124,52 @@ def scan_log(path, deadline=None):
             "note": "规则扫描结果，尚未接入模型分析；错误、警告和堆栈数量可能重叠。"}
 
 
-def process(job_id, path, delete_after, config):
-    start = time.monotonic()
+@dataclass(frozen=True)
+class Inspection:
+    source: Path
+    snapshot: Snapshot
+    started: float
+
+
+def process(job_id, path, delete_after, config, inspection=None):
+    start = inspection.started if inspection else time.monotonic()
     deadline = start + TOTAL_SECONDS
+    window = inspection.snapshot.window if inspection else None
     result = {}
+
+    def result_json():
+        if not window:
+            return json.dumps(result, ensure_ascii=False)
+        display = original_coordinates(result, window)
+        display['inspection'] = inspection.snapshot.window.details(inspection.snapshot.retry)
+        return json.dumps(display, ensure_ascii=False)
+
+    def finish(status, error=None):
+        elapsed = round(time.monotonic() - start, 2)
+        if inspection:
+            finish_inspection(job_id, inspection.source.name, status, elapsed, result_json(), error,
+                              checkpoint=asdict(window.end) if status == 'completed' else None)
+        else:
+            update(job_id, status=status, elapsed=elapsed, result=result_json(), error=error)
+
     try:
         update(job_id, status="running")
         identity = source_identity(path)
         result = scan_log(path, deadline)
         result['scan_elapsed'] = round(time.monotonic() - start, 2)
         result['note'] = '规则扫描仅作辅助；两个 Agent 的分析状态见下方。'
-        update(job_id, result=json.dumps(result, ensure_ascii=False))
+        update(job_id, result=result_json())
 
         def report(stage, details):
             result['agent_stage'] = stage
             result['recognition_progress'] = details
-            update(job_id, status=stage, elapsed=round(time.monotonic() - start, 2), result=json.dumps(result, ensure_ascii=False))
+            update(job_id, status=stage, elapsed=round(time.monotonic() - start, 2), result=result_json())
 
         def report_local(overview):
             result['local_summary'] = {key: value for key, value in overview.items() if key != 'source'}
 
+        if window:
+            config = {**config, 'source_first_line': window.first_line}
         if config.get('mode') == 'summary':
             with TemporaryDirectory(dir=DATA_DIR, prefix='summary_') as directory:
                 agents = run_summary(path, config, report, start, Path(directory) / 'index', report_local)
@@ -149,12 +180,16 @@ def process(job_id, path, delete_after, config):
         if source_identity(path) != identity:
             raise RuntimeError('分析期间源文件发生变化，无法确认分析和证据')
         findings = [item for segment in agents['recognition']['segments'] for item in segment['findings']]
-        result['evidence_backup'] = backup_evidence(path, DATA_DIR / 'evidence' / f'{job_id}.zip', findings, deadline, identity)
+        source_range = {**window.details(inspection.snapshot.retry), 'filename': inspection.source.name} if window else None
+        result['evidence_backup'] = backup_evidence(path, DATA_DIR / 'evidence' / f'{job_id}.zip', findings, deadline, identity,
+                                                   source_range=source_range)
+        if inspection:
+            verify(inspection.source, window, deadline)
         if time.monotonic() >= deadline:
             raise RuntimeError('达到 10 分钟时间限制，分析任务未按时完成')
         result['agent_stage'] = 'completed' if agents['recognition']['complete'] else 'partial'
         status = 'completed' if agents['recognition']['complete'] else 'partial'
-        update(job_id, status=status, elapsed=round(time.monotonic() - start, 2), result=json.dumps(result, ensure_ascii=False))
+        finish(status)
     except Exception as exc:
         if isinstance(exc, RuntimeError):
             message = str(exc)
@@ -164,18 +199,83 @@ def process(job_id, path, delete_after, config):
         if result['failure_stage'] == 'backing_up' and 'evidence_backup' not in result:
             result['evidence_backup'] = {'status': 'failed', 'error': message}
         result['agent_stage'] = 'failed'
-        update(job_id, result=json.dumps(result, ensure_ascii=False), status="failed", elapsed=round(time.monotonic() - start, 2), error=message)
+        finish('failed', message)
     finally:
         if delete_after:
             path.unlink(missing_ok=True)
 
 
-def new_job(filename):
+def insert_job(db, job_id, filename):
+    db.execute("INSERT INTO analyses(id,filename,status,created_at) VALUES(?,?,?,?)",
+               (job_id, filename, "pending", datetime.now(timezone.utc).isoformat()))
+
+
+def new_job(filename, incremental=False):
     job_id = uuid4().hex
     with connect() as db:
-        db.execute("INSERT INTO analyses(id,filename,status,created_at) VALUES(?,?,?,?)",
-                   (job_id, filename, "pending", datetime.now(timezone.utc).isoformat()))
+        if incremental:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute("INSERT OR IGNORE INTO inspection_checkpoints VALUES (?, '{}', NULL)", (filename,))
+            reserved = db.execute('UPDATE inspection_checkpoints SET active_job=? WHERE filename=? AND active_job IS NULL',
+                                  (job_id, filename))
+            if not reserved.rowcount:
+                raise HTTPException(409, '这份日志已有增量巡检任务在运行')
+        insert_job(db, job_id, filename)
     return job_id
+
+
+def finish_inspection(job_id, filename, status, elapsed, result, error=None, *, checkpoint=None):
+    # Completion and checkpoint advancement are committed in the same transaction.
+    with connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if checkpoint is None:
+            reserved = db.execute('UPDATE inspection_checkpoints SET active_job=NULL WHERE filename=? AND active_job=?',
+                                  (filename, job_id))
+        else:
+            reserved = db.execute('UPDATE inspection_checkpoints SET state=?, active_job=NULL WHERE filename=? AND active_job=?',
+                                  (json.dumps({'checkpoint': checkpoint}), filename, job_id))
+        if not reserved.rowcount:
+            return
+        db.execute('UPDATE analyses SET status=?, elapsed=?, result=?, error=? WHERE id=?',
+                   (status, elapsed, result, error, job_id))
+
+
+def inspect_file(job_id, path, config):
+    started = time.monotonic()
+    deadline = started + TOTAL_SECONDS
+    result = {}
+    try:
+        with connect() as db:
+            row = db.execute('SELECT state FROM inspection_checkpoints WHERE filename=? AND active_job=?',
+                             (path.name, job_id)).fetchone()
+        if not row:
+            raise RuntimeError('巡检任务已中断')
+        state = json.loads(row['state'])
+        with TemporaryDirectory(dir=DATA_DIR, prefix='inspection_') as directory:
+            local_path = Path(directory) / 'range.log'
+            selected = snapshot(path, local_path, state, deadline)
+            window = selected.window
+            result['inspection'] = window.details(selected.retry)
+            if window.begin == window.end.offset:
+                verify(path, window, deadline)
+                result['inspection']['no_new_data'] = True
+                result['counts'] = {'records': 0, 'error': 0, 'warning': 0, 'traceback': 0}
+                result['examples'] = []
+                finish_inspection(job_id, path.name, 'completed', round(time.monotonic() - started, 2),
+                                  json.dumps(result, ensure_ascii=False), checkpoint=asdict(window.end))
+                return
+            state['pending'] = asdict(window)
+            with connect() as db:
+                saved = db.execute('UPDATE inspection_checkpoints SET state=? WHERE filename=? AND active_job=?',
+                                   (json.dumps(state), path.name, job_id))
+                if not saved.rowcount:
+                    raise RuntimeError('巡检任务已中断')
+                db.execute('UPDATE analyses SET result=? WHERE id=?', (json.dumps(result, ensure_ascii=False), job_id))
+            process(job_id, local_path, False, config, Inspection(path, selected, started))
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, RuntimeError) else f'增量巡检失败：{type(exc).__name__}'
+        finish_inspection(job_id, path.name, 'failed', round(time.monotonic() - started, 2),
+                          json.dumps(result, ensure_ascii=False), message)
 
 
 AnalysisMode = Literal['raw', 'summary']
@@ -184,6 +284,7 @@ AnalysisMode = Literal['raw', 'summary']
 class AnalyzeRequest(BaseModel):
     filename: str
     mode: AnalysisMode = 'raw'
+    incremental: bool = False
 
 
 class DeleteAnalysesRequest(BaseModel):
@@ -326,8 +427,11 @@ async def analyze(request: AnalyzeRequest):
     path = LOG_DIR / name
     if Path(name).name != name or not name.endswith(".log") or path.is_symlink() or not path.is_file() or path.resolve().parent != LOG_DIR.resolve():
         raise HTTPException(400, "日志文件不存在或不允许访问")
-    job_id = new_job(name)
-    asyncio.create_task(asyncio.to_thread(process, job_id, path, False, config))
+    job_id = new_job(name, request.incremental)
+    if request.incremental:
+        asyncio.create_task(asyncio.to_thread(inspect_file, job_id, path, config))
+    else:
+        asyncio.create_task(asyncio.to_thread(process, job_id, path, False, config))
     return {"id": job_id}
 
 

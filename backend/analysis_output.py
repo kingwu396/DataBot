@@ -29,12 +29,14 @@ def escape(text):
     return re.sub(r'([\\`*_{}\[\]<>#!|])', r'\\\1', str(text)).replace('\n', ' ')
 
 
-def render_report(report, findings, complete, *, summary=False):
+def render_report(report, findings, complete, *, summary=False, line_offset=0, incremental=False):
     by_id = {item['id']: item for item in findings}
     if summary:
         coverage = '模型已处理全部摘要批次，结论基于聚合信息和代表原文。' if complete else '部分摘要批次未完成，结论仅基于已处理的摘要及代表原文。'
     else:
         coverage = '日志识别已完整覆盖。' if complete else '仍有日志未识别，不能判断整体正常。'
+        if incremental:
+            coverage = '本轮巡检范围已完整识别。' if complete else '本轮巡检范围仅部分识别。'
     lines = [coverage]
     if not findings:
         return lines[0] + '\n\n已处理范围内未发现异常线索；这不代表业务一定正常。'
@@ -42,7 +44,7 @@ def render_report(report, findings, complete, *, summary=False):
     for issue in report['issues']:
         finding = by_id[issue['finding_id']]
         lines.extend(['', f"### {escape(finding['id'])} · {escape(finding['kind'])}", escape(finding['summary']),
-                      f"- 日志证据：第 {', '.join(map(str, finding['lines'][:8]))} 行（完整引用见下方识别结果）"])
+                      f"- 日志证据：第 {', '.join(str(line + line_offset) for line in finding['lines'][:8])} 行（完整引用见下方识别结果）"])
         if finding.get('error_record_count'):
             lines.append(f"- 引用的报错记录：{finding['error_record_count']} 条")
         for count in finding.get('verified_counts', []):

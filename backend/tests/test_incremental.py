@@ -1,0 +1,233 @@
+import asyncio
+import json
+import re
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from fastapi import HTTPException
+
+import main
+import model_agents as agents
+import summary_agents
+
+
+def line(marker):
+    return f'2026-12-02 09:58:00 sync.py[line:10] ERROR: {marker}\n'.encode()
+
+
+class IncrementalTests(unittest.TestCase):
+    def setUp(self):
+        resources = ExitStack()
+        self.addCleanup(resources.close)
+        self.root = Path(resources.enter_context(tempfile.TemporaryDirectory()))
+        resources.enter_context(patch.multiple(main, DB_PATH=self.root / 'test.sqlite3', DATA_DIR=self.root))
+        self.path = self.root / 'demo.log'
+        self.restart()
+        self.config = {'provider': 'openai', 'model': 'mock', 'redact': False, 'mode': 'raw'}
+        self.recognized = []
+        resources.enter_context(patch.object(agents, 'call_model', side_effect=self.model))
+
+    def restart(self):
+        async def start():
+            async with main.lifespan(main.app):
+                pass
+        asyncio.run(start())
+
+    def append(self, content):
+        with self.path.open('ab') as source:
+            source.write(content)
+
+    def model(self, config, system, user, timeout):
+        if system != agents.IDENTIFY_SYSTEM:
+            items = json.loads(user.split('\n', 1)[1])
+            return json.dumps({'issues': [{'finding_id': item['id'], 'possible_cause': '待确认',
+                                          'next_step': '检查日志'} for item in items]})
+        refs = re.findall(r'\[(B\d+)\] ([^\n]*)', user)
+        self.recognized.extend(text for _, text in refs)
+        return json.dumps({'findings': [{'summary': text, 'refs': [ref], 'kind': '明确错误'}
+                                        for ref, text in refs]})
+
+    def run_inspection(self):
+        job = main.new_job(self.path.name, incremental=True)
+        main.inspect_file(job, self.path, self.config)
+        return main.get_analysis(job)
+
+    def checkpoint(self):
+        with main.connect() as db:
+            row = db.execute('SELECT state FROM inspection_checkpoints WHERE filename=?', (self.path.name,)).fetchone()
+        return json.loads(row['state'])
+
+    def test_appends_keep_original_positions_and_empty_run_uses_no_model(self):
+        first, second = line('first'), line('second')
+        self.path.write_bytes(first)
+        self.assertEqual(self.run_inspection()['status'], 'completed')
+        self.recognized.clear()
+        self.append(second)
+        row = self.run_inspection()
+        self.assertEqual(row['status'], 'completed', row['error'])
+        self.assertEqual(len(self.recognized), 1)
+        self.assertIn('second', self.recognized[0])
+        result = row['result']
+        self.assertEqual(result['inspection']['first_line'], 2)
+        recognition = result['agents']['recognition']
+        self.assertEqual(recognition['segments'][0]['start_byte'], len(first))
+        self.assertEqual(recognition['findings'][0]['lines'], [2])
+        self.assertIn('第 2 行', result['agents']['analysis'])
+        self.assertEqual(self.checkpoint()['checkpoint']['offset'], len(first + second))
+        with ZipFile(main.download_evidence(row['id']).path) as backup:
+            self.assertEqual(backup.read('line-2.log'), second)
+            manifest = json.loads(backup.read('manifest.json'))
+            self.assertEqual(manifest['records'][0]['start_byte'], len(first))
+            self.assertEqual(manifest['source_range']['filename'], self.path.name)
+        self.recognized.clear()
+        self.assertTrue(self.run_inspection()['result']['inspection']['no_new_data'])
+        self.assertEqual(self.recognized, [])
+        self.assertEqual(self.path.read_bytes(), first + second)
+
+    def test_partial_coverage_retries_fixed_range_before_new_appends(self):
+        first = line('start')
+        self.path.write_bytes(first)
+        self.run_inspection()
+        self.append(line('right') + line('wrong'))
+
+        def flaky(config, system, user, timeout):
+            if system == agents.IDENTIFY_SYSTEM and 'wrong' in user:
+                raise agents.ModelError('模拟临时故障', True)
+            return self.model(config, system, user, timeout)
+
+        with patch.multiple(agents, call_model=flaky, CHUNK_BYTES=len(line('right')), MAX_RETRIES=0):
+            partial = self.run_inspection()
+        self.assertEqual(partial['status'], 'partial', partial['error'])
+        self.assertEqual(self.checkpoint()['checkpoint']['offset'], len(first))
+        self.assertEqual(partial['result']['agents']['recognition']['findings'][0]['lines'], [2])
+        self.append(line('later'))
+        self.recognized.clear()
+        retry = self.run_inspection()
+        self.assertTrue(retry['result']['inspection']['retry'])
+        self.assertEqual(retry['result']['inspection']['first_line'], 2)
+        self.assertEqual(retry['result']['inspection']['last_line'], 3)
+        self.assertEqual([text.rsplit(' ', 1)[-1] for text in self.recognized], ['right', 'wrong'])
+        self.assertEqual(self.run_inspection()['result']['inspection']['first_line'], 4)
+
+    def test_restart_keeps_pending_range_and_releases_running_slot(self):
+        self.path.write_bytes(line('start'))
+        self.run_inspection()
+        self.append(line('retry'))
+        job = main.new_job(self.path.name, incremental=True)
+        with patch.object(main, 'process', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                main.inspect_file(job, self.path, self.config)
+        self.restart()
+        self.assertEqual(main.get_analysis(job)['status'], 'failed')
+        self.append(line('later'))
+        retry = self.run_inspection()
+        self.assertTrue(retry['result']['inspection']['retry'])
+        self.assertEqual(retry['result']['inspection']['last_line'], 2)
+        self.assertEqual(self.run_inspection()['result']['inspection']['first_line'], 3)
+
+    def test_replacement_and_truncation_restart_from_head(self):
+        self.path.write_bytes(line('original') * 2)
+        self.run_inspection()
+        replacement = self.root / 'replacement.log'
+        replacement.write_bytes(line('replacement'))
+        replacement.replace(self.path)
+        replaced = self.run_inspection()['result']['inspection']
+        self.assertEqual(replaced['first_line'], 1)
+        self.assertIn('替换', replaced['reset_reason'])
+        self.path.write_bytes(b'')
+        cleared = self.run_inspection()['result']['inspection']
+        self.assertTrue(cleared['no_new_data'])
+        self.assertIn('截断', cleared['reset_reason'])
+        self.append(line('again'))
+        self.assertEqual(self.run_inspection()['result']['inspection']['first_line'], 1)
+
+    def test_append_while_model_runs_and_partial_line_wait_for_next_scan(self):
+        initial = line('initial')
+        appended = line('added')
+        self.path.write_bytes(initial)
+        extended = False
+
+        def growing(config, system, user, timeout):
+            nonlocal extended
+            if not extended and system == agents.IDENTIFY_SYSTEM:
+                self.append(appended[:-1])
+                extended = True
+            return self.model(config, system, user, timeout)
+
+        with patch.object(agents, 'call_model', side_effect=growing):
+            self.assertEqual(self.run_inspection()['status'], 'completed')
+        self.assertEqual(self.checkpoint()['checkpoint']['offset'], len(initial))
+        self.assertTrue(self.run_inspection()['result']['inspection']['no_new_data'])
+        self.append(b'\n')
+        self.assertEqual(self.run_inspection()['result']['inspection']['first_line'], 2)
+
+    def test_rotation_during_analysis_does_not_commit_previous_file(self):
+        self.path.write_bytes(line('old'))
+        replacement = self.root / 'replacement.log'
+        replacement.write_bytes(line('new'))
+
+        def rotate(config, system, user, timeout):
+            if system == agents.IDENTIFY_SYSTEM and replacement.exists():
+                replacement.replace(self.path)
+            return self.model(config, system, user, timeout)
+
+        with patch.object(agents, 'call_model', side_effect=rotate):
+            failed = self.run_inspection()
+        self.assertEqual(failed['status'], 'failed')
+        self.assertNotIn('checkpoint', self.checkpoint())
+        retry = self.run_inspection()
+        self.assertEqual(retry['status'], 'completed', retry['error'])
+        self.assertEqual(retry['result']['inspection']['first_line'], 1)
+        self.assertIn('替换', retry['result']['inspection']['reset_reason'])
+
+    def test_only_one_incremental_job_can_reserve_the_same_file(self):
+        self.path.write_bytes(line('start'))
+        first = main.new_job(self.path.name, incremental=True)
+        with self.assertRaises(HTTPException) as error:
+            main.new_job(self.path.name, incremental=True)
+        self.assertEqual(error.exception.status_code, 409)
+        main.inspect_file(first, self.path, self.config)
+        self.assertTrue(self.run_inspection()['result']['inspection']['no_new_data'])
+
+    def test_summary_mode_keeps_evidence_in_original_coordinates(self):
+        initial, added = line('initial'), line('second')
+        self.path.write_bytes(initial)
+        self.run_inspection()
+        self.append(added)
+        self.config['mode'] = 'summary'
+
+        def summarized(config, system, user, timeout):
+            if system == summary_agents.IDENTIFY_SUMMARY:
+                samples = [json.loads(text) for text in user.splitlines()[1:]]
+                self.assertEqual(len(samples), 1)
+                self.assertIn('second', samples[0]['sample'])
+                return json.dumps({'findings': [{'summary': '补充报错', 'refs': [samples[0]['ref']], 'kind': '明确错误'}]})
+            return self.model(config, system, user, timeout)
+
+        with patch.object(agents, 'call_model', side_effect=summarized):
+            row = self.run_inspection()
+        self.assertEqual(row['status'], 'completed', row['error'])
+        result = row['result']['agents']
+        self.assertEqual(result['recognition']['segments'][0]['first_ref_line'], 2)
+        self.assertEqual(result['recognition']['findings'][0]['refs'], ['L2'])
+        self.assertIn('第 2 行', result['analysis'])
+        with ZipFile(main.download_evidence(row['id']).path) as backup:
+            self.assertEqual(backup.read('line-2.log'), added)
+
+    def test_failed_model_keeps_unconfirmed_initial_range(self):
+        self.path.write_bytes(line('initial'))
+        with patch.object(agents, 'call_model', side_effect=agents.ModelError('模拟配置故障', False)):
+            self.assertEqual(self.run_inspection()['status'], 'failed')
+        self.assertNotIn('checkpoint', self.checkpoint())
+        self.append(line('added'))
+        retry = self.run_inspection()['result']['inspection']
+        self.assertEqual((retry['first_line'], retry['last_line'], retry['retry']), (1, 1, True))
+        self.assertEqual(self.run_inspection()['result']['inspection']['first_line'], 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

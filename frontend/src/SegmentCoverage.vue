@@ -15,6 +15,6 @@ const labels = {completed: '识别成功', failed: '识别失败', running: '识
       <div v-for="(finding, index) in segment.findings" :key="index"><strong>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div>
       <p v-if="segment.omitted_findings" class="hint">此片段还有 {{segment.omitted_findings}} 条线索未保存。</p>
     </div>
-    <p v-if="recognition.unprocessed_from != null" class="error">未开始识别的范围：字节 {{recognition.unprocessed_from}}～{{recognition.total_bytes}}。</p>
+    <p v-if="recognition.unprocessed_from != null" class="error">未开始识别的范围：字节 {{recognition.unprocessed_from}}～{{recognition.source_end_byte ?? recognition.total_bytes}}。</p>
   </details>
 </template>

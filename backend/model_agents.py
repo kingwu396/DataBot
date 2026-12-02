@@ -309,10 +309,16 @@ def finish_analysis(config, status_callback, recognition, size, deadline):
         raise RuntimeError('已达到时间限制，问题分析 Agent 未完成')
     priority = {'明确错误': 0, '待确认线索': 1, '普通提示': 2}
     selected = sorted(recognition['findings'], key=lambda item: priority[item['kind']])
+    line_offset = config.get('source_first_line', 1) - 1
     inputs = [{key: item[key] for key in ('id', 'kind', 'summary', 'evidence', 'lines', 'error_record_count')} for item in selected]
     for entry, item in zip(inputs, selected):
+        if line_offset:
+            entry['lines'] = [line + line_offset for line in item['lines']]
         if item.get('verified_counts'):
-            entry['verified_counts'] = item['verified_counts']
+            entry['verified_counts'] = [
+                {key: value + line_offset if key in ('zero_line', 'positive_line') else value
+                 for key, value in count.items()} for count in item['verified_counts']
+            ]
         if item.get('review_status'):
             entry['review_status'] = item['review_status']
     user = '只分析以下已识别线索，其他范围可能存在缺口：\n' + json.dumps(inputs, ensure_ascii=False)
@@ -332,7 +338,9 @@ def finish_analysis(config, status_callback, recognition, size, deadline):
                 permanent = isinstance(exc, ModelError) and not exc.retryable
                 if attempt or permanent or time.monotonic() >= deadline:
                     raise
-    analysis = render_report(report_data, selected, recognition['complete'], summary=recognition.get('mode') == 'summary')
+    analysis = render_report(report_data, selected, recognition['complete'],
+                             summary=recognition.get('mode') == 'summary', line_offset=line_offset,
+                             incremental='source_first_line' in config)
     analysis_elapsed = round(time.monotonic() - analysis_start, 2)
     status_callback('rewriting', recognition)
     remaining = deadline - time.monotonic()
