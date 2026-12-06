@@ -6,3 +6,4 @@ frontend/dist/
 data/
 predict/
 .DS_Store
+.vscode/

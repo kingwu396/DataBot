@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import threading
@@ -27,9 +28,11 @@ class SummaryJobTests(unittest.TestCase):
         self.addCleanup(self.resources.close)
         self.data = Path(self.resources.enter_context(tempfile.TemporaryDirectory()))
         self.resources.enter_context(patch.multiple(main, DATA_DIR=self.data, DB_PATH=self.data / 'test.sqlite3'))
-        with main.connect() as db:
-            db.execute('CREATE TABLE analyses (id TEXT PRIMARY KEY, filename TEXT, status TEXT, '
-                       'created_at TEXT, elapsed REAL, result TEXT, error TEXT)')
+        async def initialize():
+            async with main.lifespan(main.app):
+                pass
+
+        asyncio.run(initialize())
         self.source = self.data / 'sample.log'
         self.source.write_text(INPUT, encoding='utf-8')
         self.config = {'mode': 'summary', 'provider': 'openai', 'redact': True, 'model': 'mock'}

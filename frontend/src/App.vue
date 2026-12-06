@@ -4,6 +4,7 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import SegmentCoverage from './SegmentCoverage.vue'
 import RecognitionCoverage from './RecognitionCoverage.vue'
+import InspectionSchedule from './InspectionSchedule.vue'
 const logs = ref([]), selected = ref(''), file = ref(null), source = ref('existing')
 const analysisMode = ref('raw')
 const incremental = ref(false)
@@ -20,6 +21,9 @@ const settingsMessage = ref(''), saving = ref(false), testing = ref(false), test
 const models = ref([]), loadingModels = ref(false), modelsMessage = ref('')
 let modelsRequestId = 0
 const savedSettings = ref('')
+const savedRemoteUrl = ref('')
+const keyPlaceholder = computed(() => settings.value.has_api_key && settings.value.profiles.openai.base_url.replace(/\/+$/, '') === savedRemoteUrl.value
+  ? '已保存，留空保持不变' : '按当前服务要求填写')
 const configSnapshot = () => JSON.stringify([settings.value.provider,settings.value.profiles,settings.value.redact,settings.value.rewrite])
 const hasUnsavedSettings = computed(() => configSnapshot() !== savedSettings.value || !!settings.value.api_key)
 let timer
@@ -31,6 +35,10 @@ async function api(url, opts) {
   return body
 }
 async function refreshHistory() { history.value = await api('/api/analyses') }
+async function refreshScheduledHistory() {
+  try { await refreshHistory() }
+  catch { historyMessage.value = '无法更新最近分析，请检查后端。' }
+}
 function changeHistoryTab(id) { historyTab.value = id; selectedHistory.value = []; historyMessage.value = '' }
 function selectVisible(event) { selectedHistory.value = event.target.checked ? visibleHistory.value.map(item => item.id) : [] }
 async function deleteHistory(ids) {
@@ -64,6 +72,13 @@ async function start() {
   } catch (e) { error.value = e.message; busy.value = false }
 }
 function showHistory(item) { if (!busy.value) { job.value = item; error.value = '' } }
+async function showScheduled(id) {
+  if (busy.value) return
+  busy.value = true
+  error.value = ''
+  document.getElementById('analysis-result')?.scrollIntoView()
+  await poll(id)
+}
 watch(() => [settings.value.provider, settings.value.profiles[settings.value.provider].base_url, settings.value.api_key], () => {
   modelsRequestId++; models.value = []; modelsMessage.value = ''; loadingModels.value = false
 })
@@ -84,7 +99,7 @@ async function saveSettings() {
   saving.value = true; settingsMessage.value = ''
   try {
     const saved = await api('/api/settings', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(settings.value)})
-    settings.value = {...saved, api_key:''}; savedSettings.value = configSnapshot(); settingsMessage.value = '模型配置已保存。'
+    applyModelSettings(saved); settingsMessage.value = '模型配置已保存。'
   } catch (e) { settingsMessage.value = e.message } finally { saving.value = false }
 }
 async function testConnection() {
@@ -93,7 +108,12 @@ async function testConnection() {
   try { await api('/api/settings/test', {method:'POST'}); testMessage.value = '连接成功，模型已响应。' }
   catch (e) { testMessage.value = e.message } finally { testing.value = false }
 }
-onMounted(async () => { try { logs.value = await api('/api/logs'); if (logs.value.length) selected.value = logs.value[0].name; settings.value = {...await api('/api/settings'), api_key:''}; savedSettings.value = configSnapshot(); await refreshHistory() } catch (e) { error.value = '无法连接本地服务，请检查启动脚本。' } })
+function applyModelSettings(saved) {
+  settings.value = {...saved, api_key:''}
+  savedSettings.value = configSnapshot()
+  savedRemoteUrl.value = saved.profiles.openai.base_url.replace(/\/+$/, '')
+}
+onMounted(async () => { try { logs.value = await api('/api/logs'); if (logs.value.length) selected.value = logs.value[0].name; applyModelSettings(await api('/api/settings')); await refreshHistory() } catch (e) { error.value = '无法连接本地服务，请检查启动脚本。' } })
 onUnmounted(() => clearTimeout(timer))
 </script>
 <template>
@@ -102,7 +122,7 @@ onUnmounted(() => clearTimeout(timer))
     <main>
       <div class="intro"><div><p class="eyebrow">日志巡检</p><h1>让日志中的问题<br>更容易被看见。</h1><p class="lead">选择日志，使用两个 Agent 识别和分析异常。</p></div><div class="step-note"><span>分析流程</span><strong>识别 → 分析</strong><p>结果保存在本机。飞书通知尚未接入。</p></div></div>
       <section class="panel model-panel"><div class="section-title"><div><span class="number">01</span><h2>模型配置</h2></div><p>两个 Agent 使用同一配置</p></div>
-        <div class="settings-grid"><div><label for="provider">接入方式</label><select id="provider" v-model="settings.provider" @change="changeProvider"><option value="openai">外部 OpenAI 兼容 API</option><option value="ollama">本机 Ollama</option></select></div><div><label for="base">服务地址</label><input id="base" v-model.trim="settings.profiles[settings.provider].base_url" placeholder="模型服务地址"></div><div><label for="model">模型名称</label><input id="model" v-model.trim="settings.profiles[settings.provider].model" :placeholder="settings.provider === 'ollama' ? '例如 qwen3.5:35b-a3b' : '选择或手动填写模型名称'"><div class="model-list-control"><select aria-label="可用模型" :disabled="!models.length" :value="models.includes(settings.profiles[settings.provider].model) ? settings.profiles[settings.provider].model : ''" @change="selectModel"><option value="">{{models.length ? '选择模型' : '请先获取模型'}}</option><option v-for="model in models" :key="model" :value="model">{{model}}</option></select><button class="secondary" type="button" :disabled="loadingModels || busy || saving || testing" @click="fetchModels">{{loadingModels ? '获取中…' : '获取模型'}}</button></div><p v-if="modelsMessage" class="hint" role="status">{{modelsMessage}}</p></div><div v-if="settings.provider==='openai'"><label for="key">API 密钥</label><input id="key" v-model="settings.api_key" type="password" :placeholder="settings.has_api_key ? '已保存，留空保持不变' : '按服务要求填写'"></div></div>
+        <div class="settings-grid"><div><label for="provider">接入方式</label><select id="provider" v-model="settings.provider" @change="changeProvider"><option value="openai">外部 OpenAI 兼容 API</option><option value="ollama">本机 Ollama</option></select></div><div><label for="base">服务地址</label><input id="base" v-model.trim="settings.profiles[settings.provider].base_url" placeholder="模型服务地址"></div><div><label for="model">模型名称</label><input id="model" v-model.trim="settings.profiles[settings.provider].model" :placeholder="settings.provider === 'ollama' ? '例如 qwen3.5:35b-a3b' : '选择或手动填写模型名称'"><div class="model-list-control"><select aria-label="可用模型" :disabled="!models.length" :value="models.includes(settings.profiles[settings.provider].model) ? settings.profiles[settings.provider].model : ''" @change="selectModel"><option value="">{{models.length ? '选择模型' : '请先获取模型'}}</option><option v-for="model in models" :key="model" :value="model">{{model}}</option></select><button class="secondary" type="button" :disabled="loadingModels || busy || saving || testing" @click="fetchModels">{{loadingModels ? '获取中…' : '获取模型'}}</button></div><p v-if="modelsMessage" class="hint" role="status">{{modelsMessage}}</p></div><div v-if="settings.provider==='openai'"><label for="key">API 密钥</label><input id="key" v-model="settings.api_key" type="password" :placeholder="keyPlaceholder"></div></div>
         <label class="redact-choice"><input type="checkbox" v-model="settings.redact">发送给模型前脱敏</label><label class="redact-choice"><input type="checkbox" v-model="settings.rewrite">额外调用模型整理表达（增加耗时，默认关闭）</label><p class="hint">{{settings.redact ? '脱敏规则可能无法覆盖所有敏感信息。' : '已关闭脱敏，日志内容将发送给所选模型服务。'}} 远程 API 密钥以本机受限权限文件保存。切换接入方式不会覆盖另一套配置。</p><button class="secondary" :disabled="saving || busy || testing" @click="saveSettings">{{saving ? '保存中…' : '保存配置'}}</button> <button class="secondary" :disabled="saving || busy || testing" @click="testConnection">{{testing ? '测试中…' : '测试连接'}}</button><p class="hint">测试连接只发送简短测试文本，不发送日志；远程服务可能产生调用费用。</p><span v-if="settingsMessage" class="settings-message" role="status">{{settingsMessage}}</span><span v-if="testMessage" class="settings-message" role="status">{{testMessage}}</span>
       </section>
       <div class="layout">
@@ -120,7 +140,7 @@ onUnmounted(() => clearTimeout(timer))
           <p v-if="source==='existing' && incremental" class="hint">首次从头读取，之后处理新增日志。失败的范围会在下次完整重跑。</p>
           <button class="primary" :disabled="busy" @click="start">{{busy ? '正在分析…' : source==='existing' && incremental ? '开始巡检' : '开始分析'}}</button><p v-if="error" class="error" role="alert">{{error}}</p>
         </section>
-        <section class="panel result-panel"><div class="section-title"><div><span class="number">03</span><h2>分析结果</h2></div><p v-if="job">{{job.filename}}</p></div>
+        <section id="analysis-result" class="panel result-panel"><div class="section-title"><div><span class="number">03</span><h2>分析结果</h2></div><p v-if="job">{{job.filename}}<span v-if="job.trigger === 'scheduled'">　定时巡检</span></p></div>
           <div v-if="job?.result?.inspection" class="hint">
             <p v-if="job.result.inspection.reset_reason">{{job.result.inspection.reset_reason}}，本轮从文件开头读取。</p>
             <p v-if="!job.result.inspection.no_new_data">{{job.result.inspection.retry ? '重试范围' : '本轮增量范围'}}为原文第 {{job.result.inspection.first_line.toLocaleString()}}～{{job.result.inspection.last_line.toLocaleString()}} 行。<span v-if="['partial', 'failed'].includes(job.status)">读取位置已保留。</span></p>
@@ -163,12 +183,14 @@ onUnmounted(() => clearTimeout(timer))
           </div>
         </section>
       </div>
+      <InspectionSchedule :logs="logs" :request="api" :busy="busy" :model-unsaved="hasUnsavedSettings"
+        @open-result="showScheduled" @run-changed="refreshScheduledHistory" />
       <section class="history"><div class="section-title"><div><span class="number">04</span><h2>最近分析</h2></div><p>保存在本机，最多显示 50 条</p></div>
         <div class="tabs history-tabs" role="tablist" aria-label="按分析状态查看记录"><button v-for="group in groups" :key="group.id" role="tab" :aria-selected="historyTab === group.id" :class="{active:historyTab === group.id}" @click="changeHistoryTab(group.id)">{{group.label}}（{{history.filter(item => groupOf(item) === group.id).length}}）</button></div>
         <p class="hint">按分析任务的完成状态分类；成功不代表日志没有异常。删除记录不会删除原始日志。</p>
         <div v-if="visibleHistory.length && historyTab !== 'active'" class="history-actions"><label><input type="checkbox" :checked="allVisibleSelected" @change="selectVisible"> 全选当前分类</label><button class="delete-button" :disabled="!selectedHistory.length || deleting" @click="deleteHistory(selectedHistory)">删除所选（{{selectedHistory.length}}）</button></div>
         <p v-if="historyMessage" class="hint" role="status">{{historyMessage}}</p><p v-if="!visibleHistory.length" class="hint">当前分类暂无记录。</p>
-        <div v-else class="history-list"><div v-for="item in visibleHistory" :key="item.id" class="history-row"><input v-if="historyTab !== 'active'" type="checkbox" v-model="selectedHistory" :value="item.id" :aria-label="`选择 ${item.filename} ${new Date(item.created_at).toLocaleString('zh-CN')}`"><button class="history-open" @click="showHistory(item)"><span>{{item.filename}}</span><span>{{new Date(item.created_at).toLocaleString('zh-CN')}}　 ·　 {{item.status === 'completed' ? '已完成' : item.status === 'partial' ? '部分识别' : item.status === 'failed' ? '失败' : '进行中'}}</span></button><button v-if="historyTab !== 'active'" class="delete-button" :disabled="deleting" :aria-label="`删除 ${item.filename} ${new Date(item.created_at).toLocaleString('zh-CN')}`" @click="deleteHistory([item.id])">删除</button></div></div>
+        <div v-else class="history-list"><div v-for="item in visibleHistory" :key="item.id" class="history-row"><input v-if="historyTab !== 'active'" type="checkbox" v-model="selectedHistory" :value="item.id" :aria-label="`选择 ${item.filename} ${new Date(item.created_at).toLocaleString('zh-CN')}`"><button class="history-open" @click="showHistory(item)"><span>{{item.filename}}</span><span><template v-if="item.trigger === 'scheduled'">定时巡检　·　</template>{{new Date(item.created_at).toLocaleString('zh-CN')}}　 ·　 {{item.status === 'completed' ? '已完成' : item.status === 'partial' ? '部分识别' : item.status === 'failed' ? '失败' : '进行中'}}</span></button><button v-if="historyTab !== 'active'" class="delete-button" :disabled="deleting" :aria-label="`删除 ${item.filename} ${new Date(item.created_at).toLocaleString('zh-CN')}`" @click="deleteHistory([item.id])">删除</button></div></div>
       </section>
     </main>
     <footer>DataBot · 本地日志分析演示</footer>

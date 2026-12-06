@@ -298,11 +298,15 @@ def run_agents(path: Path, config: dict, status_callback, started: float):
 
 def finish_analysis(config, status_callback, recognition, size, deadline):
     segments = recognition['segments']
-    if any(item['status'] == 'failed' for item in segments):
+    failed = [item for item in segments if item['status'] == 'failed']
+    if failed:
         recognition['note'] = '部分片段识别失败，成功片段的结果已保留' if recognition['chunks'] else '所有已尝试的片段均识别失败，没有可供分析的结果'
     if not recognition['chunks'] and size:
         status_callback('recognizing', recognition)
-        raise RuntimeError(recognition['note'] or '没有成功识别的片段，问题分析未执行')
+        message = recognition['note'] or '没有成功识别的片段，问题分析未执行'
+        if failed and failed[0].get('error'):
+            message = f"{message}。第 {failed[0]['number']} 段失败原因：{failed[0]['error']}"
+        raise RuntimeError(message)
     status_callback('analyzing', recognition)
     remaining = deadline - time.monotonic()
     if remaining <= 0:

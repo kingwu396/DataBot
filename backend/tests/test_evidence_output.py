@@ -61,7 +61,7 @@ class EvidenceOutputTests(unittest.TestCase):
                 raise m.ModelError('HTTP 400',False)
             progress=[]
             with patch.object(m,'call_model',side_effect=fail):
-                with self.assertRaisesRegex(RuntimeError,'所有已尝试'):
+                with self.assertRaisesRegex(RuntimeError, '所有已尝试.*HTTP 400'):
                     m.run_agents(path,{'provider':'openai','model':'x','redact':False},lambda stage,data:progress.append(data),time.monotonic())
             self.assertEqual(calls,[m.IDENTIFY_SYSTEM])
             self.assertEqual(progress[-1]['segments'][0]['attempts'],1)

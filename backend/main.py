@@ -1,7 +1,7 @@
 """DataBot 本地演示：日志规则扫描与历史记录。"""
 import asyncio
 import json
-import os
+import logging
 import re
 import sqlite3
 import time
@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from typing import Annotated, Literal
+from typing import Annotated
 from uuid import uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -19,8 +19,11 @@ from pydantic import BaseModel, Field
 from evidence import ERROR_LEVELS, LEVEL
 from evidence_backup import backup_evidence
 from incremental import Snapshot, original_coordinates, snapshot, verify
+from inspection_schedule import (AnalysisMode, ScheduleSettings, configure_schedule, init_schedule,
+                                 next_daily_run, read_schedule, schedule_view)
 from log_preview import source_identity
 from model_agents import TOTAL_SECONDS, call_model, list_models, run_agents, validate_base_url
+from model_credentials import key_for_url, migrate_key, store_key
 from summary_agents import run_summary
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,6 +36,8 @@ MAX_UPLOAD = 300 * 1024 * 1024
 LOG_START = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}")
 TRACEBACK = re.compile(r"Traceback \(most recent call last\):")
 EXCEPTION = re.compile(r"\b([A-Za-z_][\w.]*(?:Error|Exception))\b")
+LOGGER = logging.getLogger(__name__)
+SCHEDULE_POLL_SECONDS = 1
 
 def connect():
     connection = sqlite3.connect(DB_PATH, timeout=10)
@@ -45,10 +50,14 @@ async def lifespan(_app):
     with connect() as db:
         db.execute("""CREATE TABLE IF NOT EXISTS analyses (
             id TEXT PRIMARY KEY, filename TEXT NOT NULL, status TEXT NOT NULL,
-            created_at TEXT NOT NULL, elapsed REAL, result TEXT, error TEXT)""")
+            created_at TEXT NOT NULL, elapsed REAL, result TEXT, error TEXT,
+            trigger TEXT NOT NULL DEFAULT 'manual')""")
+        if 'trigger' not in {column['name'] for column in db.execute('PRAGMA table_info(analyses)')}:
+            db.execute("ALTER TABLE analyses ADD COLUMN trigger TEXT NOT NULL DEFAULT 'manual'")
         db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("""CREATE TABLE IF NOT EXISTS inspection_checkpoints (
             filename TEXT PRIMARY KEY, state TEXT NOT NULL, active_job TEXT)""")
+        init_schedule(db)
         for row in db.execute("SELECT id, result FROM analyses WHERE status IN ('pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up') AND result IS NOT NULL").fetchall():
             try:
                 result = json.loads(row['result'])
@@ -61,7 +70,19 @@ async def lifespan(_app):
                 pass
         db.execute("UPDATE analyses SET status='failed', error='服务重启，任务未完成' WHERE status IN ('pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up')")
         db.execute('UPDATE inspection_checkpoints SET active_job=NULL WHERE active_job IS NOT NULL')
-    yield
+    profile = load_settings()['profiles']['openai']
+    if profile['model'] and profile['base_url']:
+        try:
+            migrate_key(SECRET_PATH, validate_base_url(profile['base_url']))
+        except (OSError, ValueError):
+            LOGGER.warning('无法迁移已保存的 API 密钥，请核对模型地址并重新保存密钥。')
+    stop = asyncio.Event()
+    scheduler = asyncio.create_task(schedule_loop(stop))
+    try:
+        yield
+    finally:
+        stop.set()
+        await scheduler
 
 
 app = FastAPI(title="DataBot 本地日志分析 Demo", lifespan=lifespan)
@@ -205,9 +226,15 @@ def process(job_id, path, delete_after, config, inspection=None):
             path.unlink(missing_ok=True)
 
 
-def insert_job(db, job_id, filename):
-    db.execute("INSERT INTO analyses(id,filename,status,created_at) VALUES(?,?,?,?)",
-               (job_id, filename, "pending", datetime.now(timezone.utc).isoformat()))
+def insert_job(db, job_id, filename, trigger='manual'):
+    db.execute("INSERT INTO analyses(id,filename,status,created_at,trigger) VALUES(?,?,?,?,?)",
+               (job_id, filename, "pending", datetime.now(timezone.utc).isoformat(), trigger))
+
+
+def reserve_inspection(db, filename, job_id):
+    db.execute("INSERT OR IGNORE INTO inspection_checkpoints VALUES (?, '{}', NULL)", (filename,))
+    return db.execute('UPDATE inspection_checkpoints SET active_job=? WHERE filename=? AND active_job IS NULL',
+                      (job_id, filename)).rowcount > 0
 
 
 def new_job(filename, incremental=False):
@@ -215,10 +242,7 @@ def new_job(filename, incremental=False):
     with connect() as db:
         if incremental:
             db.execute('BEGIN IMMEDIATE')
-            db.execute("INSERT OR IGNORE INTO inspection_checkpoints VALUES (?, '{}', NULL)", (filename,))
-            reserved = db.execute('UPDATE inspection_checkpoints SET active_job=? WHERE filename=? AND active_job IS NULL',
-                                  (job_id, filename))
-            if not reserved.rowcount:
+            if not reserve_inspection(db, filename, job_id):
                 raise HTTPException(409, '这份日志已有增量巡检任务在运行')
         insert_job(db, job_id, filename)
     return job_id
@@ -276,9 +300,6 @@ def inspect_file(job_id, path, config):
         message = str(exc) if isinstance(exc, RuntimeError) else f'增量巡检失败：{type(exc).__name__}'
         finish_inspection(job_id, path.name, 'failed', round(time.monotonic() - started, 2),
                           json.dumps(result, ensure_ascii=False), message)
-
-
-AnalysisMode = Literal['raw', 'summary']
 
 
 class AnalyzeRequest(BaseModel):
@@ -348,14 +369,22 @@ def task_settings():
     config = {'provider': provider, 'redact': saved['redact'], 'rewrite': saved.get('rewrite', False), **saved['profiles'][provider]}
     if not config.get('model'):
         raise HTTPException(400, '请先保存模型配置')
-    if config['provider'] == 'openai' and SECRET_PATH.exists():
-        config['api_key'] = SECRET_PATH.read_text(encoding='utf-8')
+    if provider == 'openai':
+        try:
+            config['api_key'] = key_for_url(SECRET_PATH, validate_base_url(config['base_url']))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
     return config
+
+
+def public_settings(config):
+    url = config['profiles']['openai']['base_url'].rstrip('/')
+    return {**config, 'has_api_key': bool(key_for_url(SECRET_PATH, url))}
 
 
 @app.get('/api/settings')
 def get_settings():
-    return {**load_settings(), 'has_api_key': SECRET_PATH.exists()}
+    return public_settings(load_settings())
 
 
 @app.put('/api/settings')
@@ -374,16 +403,16 @@ def save_settings(settings: ModelSettings):
     if not profiles[settings.provider]['base_url'] or not profiles[settings.provider]['model']:
         raise HTTPException(400, '请填写当前模型的服务地址和模型名称')
     config = {'provider': settings.provider, 'profiles': profiles, 'redact': settings.redact, 'rewrite': settings.rewrite}
-    if settings.clear_api_key:
-        SECRET_PATH.unlink(missing_ok=True)
+    remote_url = profiles['openai']['base_url']
+    if settings.api_key and not remote_url:
+        raise HTTPException(400, '请先填写远程服务地址，再保存 API 密钥')
     if settings.api_key:
-        fd = os.open(SECRET_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, 'w', encoding='utf-8') as secret_file:
-            secret_file.write(settings.api_key)
-        os.chmod(SECRET_PATH, 0o600)
+        store_key(SECRET_PATH, remote_url, settings.api_key)
+    elif settings.clear_api_key:
+        SECRET_PATH.unlink(missing_ok=True)
     with connect() as db:
         db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('model',?)", (json.dumps(config),))
-    return {**config, 'has_api_key': SECRET_PATH.exists()}
+    return public_settings(config)
 
 
 @app.post('/api/settings/test')
@@ -403,11 +432,8 @@ async def get_available_models(request: ModelsRequest):
     try:
         base_url = validate_base_url(request.base_url.strip())
         api_key = request.api_key or ''
-        if request.provider == 'openai' and not api_key and SECRET_PATH.exists():
-            saved_url = load_settings()['profiles']['openai']['base_url']
-            if not saved_url or base_url != validate_base_url(saved_url):
-                raise ValueError('服务地址已更改，请重新输入该服务的 API 密钥')
-            api_key = SECRET_PATH.read_text(encoding='utf-8')
+        if request.provider == 'openai' and not api_key:
+            api_key = key_for_url(SECRET_PATH, base_url)
         models = await asyncio.to_thread(list_models, request.provider, base_url, api_key)
         return {'models': models}
     except (RuntimeError, ValueError) as exc:
@@ -420,14 +446,94 @@ def list_logs():
             if p.is_file() and not p.is_symlink()]
 
 
+def log_path(name):
+    path = LOG_DIR / name
+    if Path(name).name != name or not name.endswith('.log') or path.is_symlink() or not path.is_file() or path.resolve().parent != LOG_DIR.resolve():
+        raise HTTPException(400, '日志文件不存在或不允许访问')
+    return path
+
+
+@app.get('/api/inspection-schedule')
+def get_inspection_schedule():
+    with connect() as db:
+        return schedule_view(db, time.time())
+
+
+@app.put('/api/inspection-schedule')
+def save_inspection_schedule(settings: ScheduleSettings):
+    with connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if settings.enabled:
+            log_path(settings.filename)
+            task_settings()
+        now = time.time()
+        configure_schedule(db, settings, read_schedule(db), now)
+        return schedule_view(db, now)
+
+
+def claim_due_inspection(now):
+    with connect() as db:
+        schedule = read_schedule(db)
+        if not schedule['enabled'] or schedule['next_run_at'] > now:
+            return None
+        db.execute('BEGIN IMMEDIATE')
+        schedule = read_schedule(db)
+        if not schedule['enabled'] or schedule['next_run_at'] > now:
+            return None
+
+        filename = schedule['filename']
+        occupied = db.execute('SELECT 1 FROM inspection_checkpoints WHERE filename=? AND active_job IS NOT NULL',
+                              (filename,)).fetchone()
+        if occupied:
+            return None
+
+        job_id = uuid4().hex
+        error, work = None, None
+        try:
+            path = log_path(filename)
+            config = {**task_settings(), 'mode': schedule['mode']}
+        except HTTPException as exc:
+            error = exc.detail
+        except OSError:
+            error = '无法读取日志或模型配置，请检查文件权限'
+        else:
+            if not reserve_inspection(db, filename, job_id):
+                return None
+            work = job_id, path, config
+
+        # Consuming the due time and creating the job are atomic. Any missed days coalesce into one run.
+        insert_job(db, job_id, filename, trigger='scheduled')
+        if error:
+            db.execute("UPDATE analyses SET status='failed', elapsed=0, error=? WHERE id=?", (error, job_id))
+        db.execute('''UPDATE inspection_schedule SET next_run_at=?, last_started_at=?, last_filename=?,
+                      last_job_id=? WHERE id=1''',
+                   (next_daily_run(schedule['run_time'], now), now, filename, job_id))
+        return work
+
+
+def run_due_inspection():
+    work = claim_due_inspection(time.time())
+    if work:
+        inspect_file(*work)
+
+
+async def schedule_loop(stop):
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(run_due_inspection)
+        except Exception:
+            LOGGER.exception('定时巡检调度失败')
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=SCHEDULE_POLL_SECONDS)
+        except TimeoutError:
+            pass
+
+
 @app.post("/api/analyze", status_code=202)
 async def analyze(request: AnalyzeRequest):
     config = {**task_settings(), 'mode': request.mode}
-    name = request.filename
-    path = LOG_DIR / name
-    if Path(name).name != name or not name.endswith(".log") or path.is_symlink() or not path.is_file() or path.resolve().parent != LOG_DIR.resolve():
-        raise HTTPException(400, "日志文件不存在或不允许访问")
-    job_id = new_job(name, request.incremental)
+    path = log_path(request.filename)
+    job_id = new_job(request.filename, request.incremental)
     if request.incremental:
         asyncio.create_task(asyncio.to_thread(inspect_file, job_id, path, config))
     else:
