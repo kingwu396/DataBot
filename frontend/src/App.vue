@@ -8,10 +8,13 @@ import InspectionSchedule from './InspectionSchedule.vue'
 import DailyBackups from './DailyBackups.vue'
 import FeishuSettings from './FeishuSettings.vue'
 import FeishuSend from './FeishuSend.vue'
+import AutoAlerts from './AutoAlerts.vue'
 const logs = ref([]), selected = ref(''), file = ref(null), source = ref('existing')
 const analysisMode = ref('raw')
 const incremental = ref(false)
 const job = ref(null), history = ref([]), error = ref(''), busy = ref(false)
+const linkedFinding = ref('')
+const linkedIssue = computed(() => job.value?.result?.agents?.recognition?.findings?.find(item => item.id === linkedFinding.value))
 const historyTab = ref('completed'), selectedHistory = ref([]), historyMessage = ref(''), deleting = ref(false)
 const groups = [{id:'completed',label:'分析成功'}, {id:'partial',label:'部分识别'}, {id:'failed',label:'分析失败'}, {id:'active',label:'进行中'}]
 const groupOf = item => ['completed','partial','failed'].includes(item.status) ? item.status : 'active'
@@ -75,7 +78,7 @@ async function start() {
     await poll(task.id)
   } catch (e) { error.value = e.message; busy.value = false }
 }
-function showHistory(item) { if (!busy.value) { job.value = item; error.value = '' } }
+function showHistory(item) { if (!busy.value) { linkedFinding.value = ''; job.value = item; error.value = '' } }
 async function showScheduled(id) {
   if (busy.value) return
   busy.value = true
@@ -117,7 +120,20 @@ function applyModelSettings(saved) {
   savedSettings.value = configSnapshot()
   savedRemoteUrl.value = saved.profiles.openai.base_url.replace(/\/+$/, '')
 }
-onMounted(async () => { try { logs.value = await api('/api/logs'); if (logs.value.length) selected.value = logs.value[0].name; applyModelSettings(await api('/api/settings')); await refreshHistory() } catch (e) { error.value = '无法连接本地服务，请检查启动脚本。' } })
+onMounted(async () => {
+  try {
+    logs.value = await api('/api/logs')
+    if (logs.value.length) selected.value = logs.value[0].name
+    applyModelSettings(await api('/api/settings'))
+    await refreshHistory()
+    const params = new URLSearchParams(window.location.search)
+    const analysis = params.get('analysis')
+    if (analysis && /^[0-9a-f]{32}$/.test(analysis)) {
+      linkedFinding.value = params.get('finding') || ''
+      await showScheduled(analysis)
+    }
+  } catch (e) { error.value = '无法连接本地服务，请检查启动脚本。' }
+})
 onUnmounted(() => clearTimeout(timer))
 </script>
 <template>
@@ -130,6 +146,8 @@ onUnmounted(() => clearTimeout(timer))
         <label class="redact-choice"><input type="checkbox" v-model="settings.redact">发送给模型前脱敏</label><label class="redact-choice"><input type="checkbox" v-model="settings.rewrite">额外调用模型整理表达（增加耗时，默认关闭）</label><p class="hint">{{settings.redact ? '脱敏规则可能无法覆盖所有敏感信息。' : '已关闭脱敏，日志内容将发送给所选模型服务。'}} 远程 API 密钥以本机受限权限文件保存。切换接入方式不会覆盖另一套配置。</p><button class="secondary" :disabled="saving || busy || testing" @click="saveSettings">{{saving ? '保存中…' : '保存配置'}}</button> <button class="secondary" :disabled="saving || busy || testing" @click="testConnection">{{testing ? '测试中…' : '测试连接'}}</button><p class="hint">测试连接只发送简短测试文本，不发送日志；远程服务可能产生调用费用。</p><span v-if="settingsMessage" class="settings-message" role="status">{{settingsMessage}}</span><span v-if="testMessage" class="settings-message" role="status">{{testMessage}}</span>
       </section>
       <FeishuSettings :request="api" @saved="feishuSettingsVersion++" />
+      <AutoAlerts :request="api" :settings-version="feishuSettingsVersion"
+        :can-open-analysis="!busy" @open-analysis="showScheduled" />
       <div class="layout">
         <section class="panel input-panel"><div class="section-title"><div><span class="number">02</span><h2>选择日志</h2></div><p>每次分析一份文件</p></div>
           <div class="tabs"><button :class="{active:source==='existing'}" @click="source='existing'">现有日志</button><button :class="{active:source==='upload'}" @click="source='upload'">上传文件</button></div>
@@ -146,6 +164,16 @@ onUnmounted(() => clearTimeout(timer))
           <button class="primary" :disabled="busy" @click="start">{{busy ? '正在分析…' : source==='existing' && incremental ? '开始巡检' : '开始分析'}}</button><p v-if="error" class="error" role="alert">{{error}}</p>
         </section>
         <section id="analysis-result" class="panel result-panel"><div class="section-title"><div><span class="number">03</span><h2>分析结果</h2></div><p v-if="job">{{job.filename}}<span v-if="job.trigger === 'scheduled'">　定时巡检</span></p></div>
+          <div v-if="linkedFinding && job?.result?.agents" class="example">
+            <template v-if="linkedIssue">
+              <strong>{{linkedIssue.id}} · {{linkedIssue.summary}}</strong>
+              <p class="hint">告警关联的日志证据</p>
+              <pre>{{linkedIssue.evidence}}</pre>
+              <a v-if="linkedIssue.evidence_verified && job.result.evidence_backup?.status === 'completed'"
+                :href="`/api/analyses/${job.id}/findings/${linkedIssue.id}/evidence`">下载此异常的证据 ZIP</a>
+            </template>
+            <p v-else class="hint">该异常在这条分析记录中不存在。</p>
+          </div>
           <div v-if="job?.result?.inspection" class="hint">
             <p v-if="job.result.inspection.reset_reason">{{job.result.inspection.reset_reason}}，本轮从文件开头读取。</p>
             <p v-if="!job.result.inspection.no_new_data">{{job.result.inspection.retry ? '重试范围' : '本轮增量范围'}}为原文第 {{job.result.inspection.first_line.toLocaleString()}}～{{job.result.inspection.last_line.toLocaleString()}} 行。<span v-if="['partial', 'failed'].includes(job.status)">读取位置已保留。</span></p>

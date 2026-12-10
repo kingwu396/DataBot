@@ -128,7 +128,10 @@ def recognize(config, user, refs, deadline, configuration_failed):
         try:
             correction = f'\n上一轮输出未通过校验。逐一核对引用，只使用这一批的 R1 至 R{len(refs)} 编号。' if invalid_output else ''
             retry_config = {**config, 'deepseek_quick': False} if invalid_output else config
-            reply = agents.read_json_response(agents.call_before(retry_config, IDENTIFY_SUMMARY, user + correction, deadline))
+            prompt = IDENTIFY_SUMMARY
+            if config.get('alert_hints'):
+                prompt = prompt.replace('普通警告和定期成功汇总无需报告。', '定期成功汇总无需报告。') + agents.ALERT_HINTS
+            reply = agents.read_json_response(agents.call_before(retry_config, prompt, user + correction, deadline))
             findings = reply.get('findings')
             if not isinstance(findings, list):
                 raise RuntimeError('异常识别 Agent 未返回 findings 数组')

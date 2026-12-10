@@ -1,5 +1,6 @@
 """DataBot 本地演示：日志规则扫描与历史记录。"""
 import asyncio
+import io
 import json
 import logging
 import re
@@ -13,10 +14,12 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Annotated
 from uuid import uuid4
+from zipfile import BadZipFile, ZipFile
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
+import alerts
 import daily_backup
 import feishu
 import feishu_profiles
@@ -64,6 +67,7 @@ async def lifespan(_app):
         init_schedule(db)
         daily_backup.initialize(db)
         feishu.initialize(db)
+        alerts.initialize(db)
         for row in db.execute("SELECT id, result FROM analyses WHERE status IN ('pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up') AND result IS NOT NULL").fetchall():
             try:
                 result = json.loads(row['result'])
@@ -84,7 +88,8 @@ async def lifespan(_app):
             LOGGER.warning('无法迁移已保存的 API 密钥，请核对模型地址并重新保存密钥。')
     stop = asyncio.Event()
     await asyncio.to_thread(daily_backup.cleanup, connect, DATA_DIR)
-    schedulers = [asyncio.create_task(schedule_loop(stop, action)) for action in (run_due_inspection, run_due_backup)]
+    schedulers = [asyncio.create_task(schedule_loop(stop, action))
+                  for action in (run_due_inspection, run_due_backup, run_due_alerts)]
     try:
         yield
     finally:
@@ -176,7 +181,8 @@ def process(job_id, path, delete_after, config, inspection=None):
         elapsed = round(time.monotonic() - start, 2)
         if inspection:
             finish_inspection(job_id, inspection.source.name, status, elapsed, result_json(), error,
-                              checkpoint=asdict(window.end) if status == 'completed' else None)
+                              checkpoint=asdict(window.end) if status == 'completed' else None,
+                              notify=status == 'completed' and result['evidence_backup']['status'] == 'completed')
         else:
             update(job_id, status=status, elapsed=elapsed, result=result_json(), error=error)
 
@@ -198,6 +204,8 @@ def process(job_id, path, delete_after, config, inspection=None):
 
         if window:
             config = {**config, 'source_first_line': window.first_line}
+            with connect() as db:
+                config['alert_hints'] = bool(alerts.settings(db)['enabled'])
         if config.get('mode') == 'summary':
             with TemporaryDirectory(dir=DATA_DIR, prefix='summary_') as directory:
                 agents = run_summary(path, config, report, start, Path(directory) / 'index', report_local)
@@ -255,7 +263,7 @@ def new_job(filename, incremental=False):
     return job_id
 
 
-def finish_inspection(job_id, filename, status, elapsed, result, error=None, *, checkpoint=None):
+def finish_inspection(job_id, filename, status, elapsed, result, error=None, *, checkpoint=None, notify=False):
     # Completion and checkpoint advancement are committed in the same transaction.
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -269,6 +277,8 @@ def finish_inspection(job_id, filename, status, elapsed, result, error=None, *, 
             return
         db.execute('UPDATE analyses SET status=?, elapsed=?, result=?, error=? WHERE id=?',
                    (status, elapsed, result, error, job_id))
+        if status == 'completed' and notify:
+            alerts.enqueue_inspection(db, job_id, time.time())
 
 
 def inspect_file(job_id, path, config):
@@ -543,6 +553,10 @@ def run_due_backup():
         daily_backup.run(connect, DATA_DIR, *work)
 
 
+def run_due_alerts():
+    alerts.run(connect, DATA_DIR / 'feishu_webhook.json', time.time())
+
+
 @app.get('/api/daily-backups')
 def get_daily_backups():
     with connect() as db:
@@ -645,6 +659,7 @@ def delete_analyses(request: DeleteAnalysesRequest):
             raise HTTPException(409, '分析进行中，无法删除该记录')
         if db.execute(f"SELECT 1 FROM feishu_deliveries WHERE analysis_id IN ({placeholders}) AND status='sending'", ids).fetchone():
             raise HTTPException(409, '飞书发送进行中，完成后可删除分析记录')
+        db.execute(f'DELETE FROM alert_inputs WHERE analysis_id IN ({placeholders})', ids)
         db.execute(f'DELETE FROM analyses WHERE id IN ({placeholders})', ids)
     return {'deleted': len(ids)}
 
@@ -666,6 +681,33 @@ def download_evidence(job_id: str):
     if backup.get('status') != 'completed' or not path.is_file():
         raise HTTPException(404, '该记录没有已完成的证据备份')
     return FileResponse(path, media_type='application/zip', filename=f'databot-evidence-{job_id}.zip')
+
+
+@app.get('/api/analyses/{job_id}/findings/{finding_id}/evidence')
+def download_finding_evidence(job_id: str, finding_id: str):
+    row = get_analysis(job_id)
+    result = row['result'] or {}
+    findings = (result.get('agents') or {}).get('recognition', {}).get('findings', [])
+    finding = next((item for item in findings if item.get('id') == finding_id and item.get('evidence_verified')), None)
+    path = DATA_DIR / 'evidence' / f'{row["id"]}.zip'
+    if not finding or (result.get('evidence_backup') or {}).get('status') != 'completed' or not path.is_file():
+        raise HTTPException(404, '该异常的证据不存在或已删除')
+    try:
+        with ZipFile(path) as source:
+            manifest = json.loads(source.read('manifest.json'))
+            lines = set(finding.get('lines', []))
+            records = [record for record in manifest['records'] if lines.intersection(record['cited_lines'])]
+            if not records or not lines.issubset({line for record in records for line in record['cited_lines']}):
+                raise ValueError('missing evidence')
+            output = io.BytesIO()
+            with ZipFile(output, 'w') as archive:
+                for record in records:
+                    archive.writestr(record['file'], source.read(record['file']))
+                archive.writestr('manifest.json', json.dumps({**manifest, 'records': records}, ensure_ascii=False, indent=2))
+    except (OSError, ValueError, KeyError, BadZipFile):
+        raise HTTPException(404, '无法读取该异常的完整证据') from None
+    return Response(output.getvalue(), media_type='application/zip',
+                    headers={'Content-Disposition': f'attachment; filename="databot-{job_id}-{finding_id}.zip"'})
 
 
 @app.get('/api/feishu/settings')
@@ -737,3 +779,55 @@ def send_feishu(job_id: str, request: feishu.SendRequest):
     with connect() as db:
         db.execute('UPDATE feishu_deliveries SET status=?, error=? WHERE id=?', (status, error, delivery_id))
     return {'id': delivery_id, 'status': status, 'error': error}
+
+
+class RecoveryRequest(BaseModel):
+    occurrences: int = Field(ge=1)
+
+
+@app.get('/api/alerts')
+def get_alerts():
+    with connect() as db:
+        config = alerts.settings(db)
+        profile = alerts.read_profile(DATA_DIR / 'feishu_webhook.json', config['profile_id'])
+        return alerts.view(db, profile)
+
+
+@app.put('/api/alerts')
+def save_alerts(request: alerts.AlertSettings):
+    profile = None
+    if request.profile_id:
+        profile = feishu_settings_operation(feishu_profiles.eligible_profile, request.profile_id)
+        if profile['revision'] != request.profile_revision:
+            raise HTTPException(409, '飞书配置已变化，请刷新后重新确认')
+    try:
+        with connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            alerts.configure(db, request, profile, time.time())
+            return alerts.view(db, profile)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.post('/api/alerts/{case_id}/recover')
+def recover_alert(case_id: str, request: RecoveryRequest):
+    try:
+        with connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            alerts.recover(db, case_id, request.occurrences, time.time())
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {'recovered': True}
+
+
+@app.post('/api/alert-deliveries/{delivery_id}/retry')
+def retry_alert_delivery(delivery_id: str):
+    try:
+        with connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            alerts.retry(db, delivery_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {'pending': True}

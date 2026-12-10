@@ -24,6 +24,12 @@ ERRORS = {
 }
 
 
+def result_link(job_id, finding_id):
+    if re.fullmatch(r'[0-9a-f]{32}', str(job_id)) and re.fullmatch(r'F[0-9]+', str(finding_id)):
+        return f'http://127.0.0.1:5173/?analysis={job_id}&finding={finding_id}'
+    return ''
+
+
 class PreviewRequest(BaseModel):
     redact: bool = True
     profile_id: str | None = Field(default=None, max_length=32)
@@ -39,20 +45,21 @@ def validate_webhook(webhook):
     return webhook
 
 
+def plain_field(value, limit, should_redact):
+    value = ' '.join(str(value).split())
+    if should_redact:
+        value = redact(value)
+    # Bot text recognizes <at> tags. Keep values as plain text.
+    return value.replace('<', '＜').replace('>', '＞')[:limit]
+
+
 def message_text(row, project, should_redact):
     if row['status'] != 'completed':
         raise ValueError('请选择已完成的分析结果')
 
-    def field(value, limit):
-        value = ' '.join(str(value).split())
-        if should_redact:
-            value = redact(value)
-        # Bot text recognizes special <at> tags. Only plain text belongs in these fields.
-        return value.replace('<', '＜').replace('>', '＞')[:limit]
-
     agents = (row['result'] or {}).get('agents') or {}
     by_id = {item.get('id'): item for item in agents.get('recognition', {}).get('findings', [])}
-    lines = ['DataBot 日志巡检', f'项目：{field(project, 80)}']
+    lines = ['DataBot 日志巡检', f'项目：{plain_field(project, 80, should_redact)}']
     for item in agents.get('brief', [])[:3]:
         reference = item.get('id', '')
         finding = by_id.get(reference)
@@ -62,8 +69,11 @@ def message_text(row, project, should_redact):
         timestamp = matched[1] if matched else '原文未提供可核对时间'
         locations = '、'.join(str(number) for number in finding.get('lines', [])[:5] if type(number) is int)
         evidence = f"{row['id'][:12]}/{reference}" + (f'（原文第 {locations} 行）' if locations else '')
-        lines += ['', f'异常时间：{timestamp}', f"问题：{field(item.get('summary', ''), 240)}",
-                  f"排查建议：{field(item.get('next_step', ''), 160)}", f'证据编号：{evidence}']
+        lines += ['', f'异常时间：{timestamp}', f"问题：{plain_field(item.get('summary', ''), 240, should_redact)}",
+                  f"排查建议：{plain_field(item.get('next_step', ''), 160, should_redact)}", f'证据编号：{evidence}']
+        link = result_link(row['id'], reference)
+        if link:
+            lines.append(f'查看巡检结果：{link}')
     if len(lines) == 2:
         raise ValueError('这条结果没有带证据的排查建议可发送')
     return '\n'.join(lines)
