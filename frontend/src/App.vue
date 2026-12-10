@@ -6,6 +6,8 @@ import SegmentCoverage from './SegmentCoverage.vue'
 import RecognitionCoverage from './RecognitionCoverage.vue'
 import InspectionSchedule from './InspectionSchedule.vue'
 import DailyBackups from './DailyBackups.vue'
+import FeishuSettings from './FeishuSettings.vue'
+import FeishuSend from './FeishuSend.vue'
 const logs = ref([]), selected = ref(''), file = ref(null), source = ref('existing')
 const analysisMode = ref('raw')
 const incremental = ref(false)
@@ -22,6 +24,7 @@ const settingsMessage = ref(''), saving = ref(false), testing = ref(false), test
 const models = ref([]), loadingModels = ref(false), modelsMessage = ref('')
 let modelsRequestId = 0
 const savedSettings = ref('')
+const feishuSettingsVersion = ref(0)
 const savedRemoteUrl = ref('')
 const keyPlaceholder = computed(() => settings.value.has_api_key && settings.value.profiles.openai.base_url.replace(/\/+$/, '') === savedRemoteUrl.value
   ? '已保存，留空保持不变' : '按当前服务要求填写')
@@ -121,11 +124,12 @@ onUnmounted(() => clearTimeout(timer))
   <div class="shell">
     <header><div class="brand"><span class="mark">D</span><div><strong>DataBot</strong><span>日志分析工作台</span></div></div><span class="status"><i></i>本地演示</span></header>
     <main>
-      <div class="intro"><div><p class="eyebrow">日志巡检</p><h1>让日志中的问题<br>更容易被看见。</h1><p class="lead">选择日志，使用两个 Agent 识别和分析异常。</p></div><div class="step-note"><span>分析流程</span><strong>识别 → 分析</strong><p>结果保存在本机。飞书通知尚未接入。</p></div></div>
+      <div class="intro"><div><p class="eyebrow">日志巡检</p><h1>让日志中的问题<br>更容易被看见。</h1><p class="lead">选择日志，使用两个 Agent 识别和分析异常。</p></div><div class="step-note"><span>分析流程</span><strong>识别 → 分析</strong><p>结果保存在本机，可手动发送到飞书。</p></div></div>
       <section class="panel model-panel"><div class="section-title"><div><span class="number">01</span><h2>模型配置</h2></div><p>两个 Agent 使用同一配置</p></div>
         <div class="settings-grid"><div><label for="provider">接入方式</label><select id="provider" v-model="settings.provider" @change="changeProvider"><option value="openai">外部 OpenAI 兼容 API</option><option value="ollama">本机 Ollama</option></select></div><div><label for="base">服务地址</label><input id="base" v-model.trim="settings.profiles[settings.provider].base_url" placeholder="模型服务地址"></div><div><label for="model">模型名称</label><input id="model" v-model.trim="settings.profiles[settings.provider].model" :placeholder="settings.provider === 'ollama' ? '例如 qwen3.5:35b-a3b' : '选择或手动填写模型名称'"><div class="model-list-control"><select aria-label="可用模型" :disabled="!models.length" :value="models.includes(settings.profiles[settings.provider].model) ? settings.profiles[settings.provider].model : ''" @change="selectModel"><option value="">{{models.length ? '选择模型' : '请先获取模型'}}</option><option v-for="model in models" :key="model" :value="model">{{model}}</option></select><button class="secondary" type="button" :disabled="loadingModels || busy || saving || testing" @click="fetchModels">{{loadingModels ? '获取中…' : '获取模型'}}</button></div><p v-if="modelsMessage" class="hint" role="status">{{modelsMessage}}</p></div><div v-if="settings.provider==='openai'"><label for="key">API 密钥</label><input id="key" v-model="settings.api_key" type="password" :placeholder="keyPlaceholder"></div></div>
         <label class="redact-choice"><input type="checkbox" v-model="settings.redact">发送给模型前脱敏</label><label class="redact-choice"><input type="checkbox" v-model="settings.rewrite">额外调用模型整理表达（增加耗时，默认关闭）</label><p class="hint">{{settings.redact ? '脱敏规则可能无法覆盖所有敏感信息。' : '已关闭脱敏，日志内容将发送给所选模型服务。'}} 远程 API 密钥以本机受限权限文件保存。切换接入方式不会覆盖另一套配置。</p><button class="secondary" :disabled="saving || busy || testing" @click="saveSettings">{{saving ? '保存中…' : '保存配置'}}</button> <button class="secondary" :disabled="saving || busy || testing" @click="testConnection">{{testing ? '测试中…' : '测试连接'}}</button><p class="hint">测试连接只发送简短测试文本，不发送日志；远程服务可能产生调用费用。</p><span v-if="settingsMessage" class="settings-message" role="status">{{settingsMessage}}</span><span v-if="testMessage" class="settings-message" role="status">{{testMessage}}</span>
       </section>
+      <FeishuSettings :request="api" @saved="feishuSettingsVersion++" />
       <div class="layout">
         <section class="panel input-panel"><div class="section-title"><div><span class="number">02</span><h2>选择日志</h2></div><p>每次分析一份文件</p></div>
           <div class="tabs"><button :class="{active:source==='existing'}" @click="source='existing'">现有日志</button><button :class="{active:source==='upload'}" @click="source='upload'">上传文件</button></div>
@@ -163,6 +167,8 @@ onUnmounted(() => clearTimeout(timer))
               <p v-if="job.result.agents.presentation" class="hint">以下内容由模型整理，请结合原始分析和日志核查。</p>
               <p v-if="job.result.agents.not_analyzed_findings" class="hint">本次详细分析未覆盖全部线索，另 {{job.result.agents.not_analyzed_findings}} 条可在识别结果中查看。</p>
               <div v-if="job.result.agents.brief?.length"><h3>建议先查这些问题</h3><div v-for="item in job.result.agents.brief" :key="item.id" class="example"><strong>{{item.id}} · {{item.summary}}</strong><p>先做：{{item.next_step}}</p><p class="hint">原因与影响仍需核查，证据见识别结果。</p></div></div>
+              <FeishuSend v-if="job.status==='completed' && job.result.agents.brief?.length" :key="job.id"
+                :job-id="job.id" :request="api" :settings-version="feishuSettingsVersion" />
               <details><summary>查看完整问题分析和下一步操作</summary><div class="analysis-markdown" v-html="analysisHtml"></div></details>
               <details v-if="job.result.agents.raw_analysis"><summary>查看模型原始返回</summary><pre>{{job.result.agents.raw_analysis}}</pre></details>
               <details v-if="job.result.agents.presentation" class="result-details">

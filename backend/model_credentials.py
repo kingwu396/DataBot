@@ -14,16 +14,19 @@ def read_secret(path):
         return ''
 
 
-def store_key(path, base_url, api_key):
+def write_private_text(path, content):
     with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, prefix='.model-key-', delete=False) as file:
         temporary = Path(file.name)
         try:
-            file.write(HEADER)
-            json.dump({'base_url': base_url, 'api_key': api_key}, file)
+            file.write(content)
             file.close()
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
+
+
+def store_key(path, base_url, api_key):
+    write_private_text(path, HEADER + json.dumps({'base_url': base_url, 'api_key': api_key}))
 
 
 def migrate_key(path, base_url):

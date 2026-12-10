@@ -8,6 +8,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from hmac import compare_digest
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Annotated
@@ -17,6 +18,8 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 import daily_backup
+import feishu
+import feishu_profiles
 from evidence import ERROR_LEVELS, LEVEL
 from evidence_backup import backup_evidence
 from incremental import Snapshot, original_coordinates, snapshot, verify
@@ -60,6 +63,7 @@ async def lifespan(_app):
             filename TEXT PRIMARY KEY, state TEXT NOT NULL, active_job TEXT)""")
         init_schedule(db)
         daily_backup.initialize(db)
+        feishu.initialize(db)
         for row in db.execute("SELECT id, result FROM analyses WHERE status IN ('pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up') AND result IS NOT NULL").fetchall():
             try:
                 result = json.loads(row['result'])
@@ -639,6 +643,8 @@ def delete_analyses(request: DeleteAnalysesRequest):
             raise HTTPException(404, '部分记录不存在，请刷新后重试')
         if any(row['status'] not in ('completed', 'partial', 'failed') for row in rows):
             raise HTTPException(409, '分析进行中，无法删除该记录')
+        if db.execute(f"SELECT 1 FROM feishu_deliveries WHERE analysis_id IN ({placeholders}) AND status='sending'", ids).fetchone():
+            raise HTTPException(409, '飞书发送进行中，完成后可删除分析记录')
         db.execute(f'DELETE FROM analyses WHERE id IN ({placeholders})', ids)
     return {'deleted': len(ids)}
 
@@ -660,3 +666,74 @@ def download_evidence(job_id: str):
     if backup.get('status') != 'completed' or not path.is_file():
         raise HTTPException(404, '该记录没有已完成的证据备份')
     return FileResponse(path, media_type='application/zip', filename=f'databot-evidence-{job_id}.zip')
+
+
+@app.get('/api/feishu/settings')
+def get_feishu_settings():
+    return feishu_settings_operation(feishu_profiles.list_profiles)
+
+
+def feishu_settings_operation(action, *args):
+    try:
+        return action(DATA_DIR / 'feishu_webhook.json', *args)
+    except feishu_profiles.ProfileMissing as exc:
+        raise HTTPException(404, str(exc)) from None
+    except feishu_profiles.ProfileConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except OSError:
+        raise HTTPException(500, '无法读写飞书配置，请检查本机数据目录权限') from None
+
+
+@app.post('/api/feishu/settings', status_code=201)
+def create_feishu_profile(request: feishu_profiles.ProfileDraft):
+    return feishu_settings_operation(feishu_profiles.add_profile, request, feishu.validate_webhook)
+
+
+@app.put('/api/feishu/settings/{profile_id}')
+def update_feishu_profile(profile_id: str, request: feishu_profiles.ProfileEdit):
+    return feishu_settings_operation(feishu_profiles.update_profile, profile_id, request, feishu.validate_webhook)
+
+
+@app.post('/api/feishu/settings/{profile_id}/restore')
+def restore_feishu_profile(profile_id: str, request: feishu_profiles.Revision):
+    return feishu_settings_operation(feishu_profiles.restore_profile, profile_id, request.revision)
+
+
+def prepare_feishu_preview(job_id, request):
+    row = get_analysis(job_id)
+    settings = feishu_settings_operation(feishu_profiles.eligible_profile, request.profile_id)
+    try:
+        return settings, feishu.preview(row, settings, request.redact)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.get('/api/analyses/{job_id}/feishu/history')
+def feishu_history(job_id: str):
+    with connect() as db:
+        return [dict(row) for row in db.execute('''SELECT id, target_group, created_at, redact, status, error
+            FROM feishu_deliveries WHERE analysis_id=? ORDER BY created_at DESC LIMIT 20''', (job_id,))]
+
+
+@app.post('/api/analyses/{job_id}/feishu/preview')
+def preview_feishu(job_id: str, request: feishu.PreviewRequest):
+    return prepare_feishu_preview(job_id, request)[1]
+
+
+@app.post('/api/analyses/{job_id}/feishu/send')
+def send_feishu(job_id: str, request: feishu.SendRequest):
+    settings, preview = prepare_feishu_preview(job_id, request)
+    if not preview['configured']:
+        raise HTTPException(400, '请先保存飞书机器人配置')
+    if not compare_digest(preview['preview_id'], request.preview_id):
+        raise HTTPException(409, '消息内容或目标群已变更，请重新预览后发送')
+    with connect() as db:
+        delivery_id = feishu.reserve(db, job_id, settings['group'], request.redact)
+    if not delivery_id:
+        raise HTTPException(409, '该记录已移除或正在发送，请刷新后重试')
+    status, error = feishu.deliver(settings, preview['text'])
+    with connect() as db:
+        db.execute('UPDATE feishu_deliveries SET status=?, error=? WHERE id=?', (status, error, delivery_id))
+    return {'id': delivery_id, 'status': status, 'error': error}
