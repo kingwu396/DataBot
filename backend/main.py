@@ -16,6 +16,7 @@ from uuid import uuid4
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+import daily_backup
 from evidence import ERROR_LEVELS, LEVEL
 from evidence_backup import backup_evidence
 from incremental import Snapshot, original_coordinates, snapshot, verify
@@ -58,6 +59,7 @@ async def lifespan(_app):
         db.execute("""CREATE TABLE IF NOT EXISTS inspection_checkpoints (
             filename TEXT PRIMARY KEY, state TEXT NOT NULL, active_job TEXT)""")
         init_schedule(db)
+        daily_backup.initialize(db)
         for row in db.execute("SELECT id, result FROM analyses WHERE status IN ('pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up') AND result IS NOT NULL").fetchall():
             try:
                 result = json.loads(row['result'])
@@ -77,12 +79,13 @@ async def lifespan(_app):
         except (OSError, ValueError):
             LOGGER.warning('无法迁移已保存的 API 密钥，请核对模型地址并重新保存密钥。')
     stop = asyncio.Event()
-    scheduler = asyncio.create_task(schedule_loop(stop))
+    await asyncio.to_thread(daily_backup.cleanup, connect, DATA_DIR)
+    schedulers = [asyncio.create_task(schedule_loop(stop, action)) for action in (run_due_inspection, run_due_backup)]
     try:
         yield
     finally:
         stop.set()
-        await scheduler
+        await asyncio.gather(*schedulers)
 
 
 app = FastAPI(title="DataBot 本地日志分析 Demo", lifespan=lifespan)
@@ -517,16 +520,61 @@ def run_due_inspection():
         inspect_file(*work)
 
 
-async def schedule_loop(stop):
+async def schedule_loop(stop, action):
     while not stop.is_set():
         try:
-            await asyncio.to_thread(run_due_inspection)
+            await asyncio.to_thread(action)
         except Exception:
-            LOGGER.exception('定时巡检调度失败')
+            LOGGER.exception('后台任务调度失败：%s', action.__name__)
         try:
             await asyncio.wait_for(stop.wait(), timeout=SCHEDULE_POLL_SECONDS)
         except TimeoutError:
             pass
+
+
+def run_due_backup():
+    with connect() as db:
+        work = daily_backup.claim(db, time.time())
+    if work:
+        daily_backup.run(connect, DATA_DIR, *work)
+
+
+@app.get('/api/daily-backups')
+def get_daily_backups():
+    with connect() as db:
+        db.execute('BEGIN')
+        return daily_backup.status(db)
+
+
+@app.put('/api/daily-backups')
+def save_daily_backups(settings: daily_backup.BackupSettings):
+    with connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        daily_backup.configure(db, settings, time.time())
+        return daily_backup.status(db)
+
+
+@app.post('/api/daily-backups/run', status_code=202)
+def start_daily_backup():
+    with connect() as db:
+        job_id = daily_backup.enqueue(db, time.time())
+    if job_id is None:
+        raise HTTPException(409, '已有备份任务正在运行，请等待完成')
+    return {'id': job_id}
+
+
+@app.get('/api/daily-backups/{job_id}/archive')
+def download_daily_backup(job_id: str):
+    with connect() as db:
+        row = db.execute("SELECT month FROM daily_backups WHERE id=? AND archive_state='retained'", (job_id,)).fetchone()
+    if row:
+        try:
+            archive = daily_backup.archive_path(DATA_DIR, row['month'], job_id)
+        except (OSError, RuntimeError):
+            raise HTTPException(404, '无法访问日常备份目录') from None
+        if archive.is_file() and not archive.is_symlink():
+            return FileResponse(archive, media_type='application/zip', filename=f"databot-raw-{row['month']}.zip")
+    raise HTTPException(404, '此备份已更新或不可用，请刷新后重试')
 
 
 @app.post("/api/analyze", status_code=202)

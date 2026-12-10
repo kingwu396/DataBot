@@ -228,6 +228,41 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual((retry['first_line'], retry['last_line'], retry['retry']), (1, 1, True))
         self.assertEqual(self.run_inspection()['result']['inspection']['first_line'], 2)
 
+    def test_failed_evidence_write_preserves_checkpoint_and_retries_exact_range(self):
+        first = line('initial')
+        error_record = line('second') + b'Traceback (most recent call last):\nValueError: bad input\n'
+        self.path.write_bytes(first)
+        initial = self.run_inspection()
+        self.assertEqual(initial['status'], 'completed', initial['error'])
+        confirmed = self.checkpoint()['checkpoint']
+        self.append(error_record)
+
+        with patch('evidence_backup.os.replace', side_effect=PermissionError):
+            failed = self.run_inspection()
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('证据备份写入失败', failed['error'])
+        self.assertEqual(failed['result']['failure_stage'], 'backing_up')
+        self.assertEqual(failed['result']['evidence_backup']['status'], 'failed')
+        self.assertTrue(failed['result']['agents']['analysis'])
+        self.assertEqual(self.checkpoint()['checkpoint'], confirmed)
+        with self.assertRaises(HTTPException) as response:
+            main.download_evidence(failed['id'])
+        self.assertEqual(response.exception.status_code, 404)
+
+        self.restart()
+        self.append(line('later'))
+        retry = self.run_inspection()
+        self.assertEqual(retry['status'], 'completed', retry['error'])
+        inspection = retry['result']['inspection']
+        self.assertEqual((inspection['first_line'], inspection['last_line'], inspection['retry']), (2, 4, True))
+        with ZipFile(main.download_evidence(retry['id']).path) as archive:
+            self.assertEqual(set(archive.namelist()), {'line-2.log', 'manifest.json'})
+            self.assertEqual(archive.read('line-2.log'), error_record)
+            record, = json.loads(archive.read('manifest.json'))['records']
+            self.assertEqual(record['record_line'], 2)
+            self.assertEqual((record['start_byte'], record['end_byte']), (len(first), len(first + error_record)))
+        self.assertEqual(self.run_inspection()['result']['inspection']['first_line'], 5)
+
 
 if __name__ == '__main__':
     unittest.main()

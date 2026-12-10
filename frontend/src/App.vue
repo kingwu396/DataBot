@@ -5,6 +5,7 @@ import DOMPurify from 'dompurify'
 import SegmentCoverage from './SegmentCoverage.vue'
 import RecognitionCoverage from './RecognitionCoverage.vue'
 import InspectionSchedule from './InspectionSchedule.vue'
+import DailyBackups from './DailyBackups.vue'
 const logs = ref([]), selected = ref(''), file = ref(null), source = ref('existing')
 const analysisMode = ref('raw')
 const incremental = ref(false)
@@ -185,6 +186,7 @@ onUnmounted(() => clearTimeout(timer))
       </div>
       <InspectionSchedule :logs="logs" :request="api" :busy="busy" :model-unsaved="hasUnsavedSettings"
         @open-result="showScheduled" @run-changed="refreshScheduledHistory" />
+      <DailyBackups :request="api" />
       <section class="history"><div class="section-title"><div><span class="number">04</span><h2>最近分析</h2></div><p>保存在本机，最多显示 50 条</p></div>
         <div class="tabs history-tabs" role="tablist" aria-label="按分析状态查看记录"><button v-for="group in groups" :key="group.id" role="tab" :aria-selected="historyTab === group.id" :class="{active:historyTab === group.id}" @click="changeHistoryTab(group.id)">{{group.label}}（{{history.filter(item => groupOf(item) === group.id).length}}）</button></div>
         <p class="hint">按分析任务的完成状态分类；成功不代表日志没有异常。删除记录不会删除原始日志。</p>
