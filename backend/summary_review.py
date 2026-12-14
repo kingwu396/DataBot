@@ -109,6 +109,9 @@ def review_findings(config, segments, db, source, transform, deadline):
         decision = item.get('decision')
         if decision == '排除' and missing and lines & closure and finding['kind'] != '明确错误' and not finding['error_record_count']:
             segment['findings'].remove(finding)
+            segment.setdefault('excluded_findings', []).append({
+                **finding, 'review_lines': sorted(lines & closure),
+                'exclusion_reason': '已找到同一任务的完成记录'})
             status['excluded'] += 1
         elif decision == '保留' or decision == '待确认':
             finding['review_status'] = '已回看原文' if decision == '保留' else '待确认'

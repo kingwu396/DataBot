@@ -12,10 +12,15 @@ COUNT_PATTERNS = (
 )
 COUNT_LABELS = {'result_rows': '计算结果数', 'matched_income_rules': '最终匹配的收入规则数'}
 BALANCE = re.compile(
-    r'读取\s*([0-9]{1,9})\s*(条|个对象)[，,]\s*(?:实际)?写[入出]\s*([0-9]{1,9})\s*(条|个对象)'
-    r'[，,]\s*(?:业务)?跳过\s*([0-9]{1,9})\s*(条|个对象)'
+    r'(?:读取|预计)\s*([0-9]{1,9})\s*(条|个对象)\s*[，,]\s*(?:实际)?(?:写[入出]|完成)\s*'
+    r'([0-9]{1,9})\s*(条|个对象)(?:\s*[，,]\s*(?:业务|正常)?(?:跳过|过滤)\s*([0-9]{1,9})\s*(条|个对象))?'
+    r'(?=\s*(?:$|[。；;，,]))'
 )
 TASK_ID = re.compile(r'(?:批次\s+|任务\s*ID\s*[:=]\s*)([A-Za-z0-9][A-Za-z0-9_./+=-]{0,100})', re.I)
+SOURCE_TIME = re.compile(r'^\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[,.]\d+)?')
+INFO_BODY = re.compile(r'^.*?\]\s*INFO\s*:\s*(.+)$', re.I)
+LOSS_CLAIM = re.compile(r'(?:数据|记录|结果)?(?:已|发生|疑似|可能)?(?:丢失|缺失|少写|漏写|漏掉|丢了)'
+                        r'(?:了|约)?\s*(?:\d+\s*(?:条|个对象))?(?:数据|记录|结果)?[。！!]?')
 PRICING_HEADER = re.compile(r'prebreed_pricing_constraints\.py\[line:\d+\]\s+INFO:\s*(recovery_price|chick_price|feed_price)变量匹配统计')
 PRICING_FIELDS = ('总变量数:', '匹配变量:', '未匹配变量:', '匹配率:')
 PRICING_FIELD_PREFIX = re.compile(r'prebreed_pricing_constraints\.py\[line:\d+\]\s+INFO:\s*')
@@ -43,12 +48,49 @@ def count_fact(sample):
 
 
 def balance_fact(sample):
-    if '读取' not in sample or '跳过' not in sample:
+    if ('读取' not in sample and '预计' not in sample) or '\n' in sample:
         return None
     match = BALANCE.search(sample)
-    if match and match[2] == match[4] == match[6]:
-        return tuple(int(match[i]) for i in (1, 3, 5))
+    if match and match[2] == match[4] and match[6] in (None, match[2]):
+        # A missing explanation is unknown. Never infer that nothing was skipped.
+        return int(match[1]), int(match[3]), int(match[5]) if match[5] else None
     return None
+
+
+def ground_recognition(finding, item, references):
+    """Attach only attributes observable in the cited, already transformed text."""
+    texts = [references[key]['text'].strip() for key in finding['refs']]
+    stamp = SOURCE_TIME.match(texts[0])
+    tasks = {m[1] for text in texts for m in TASK_ID.finditer(text)}
+    finding['source_time'] = stamp[0] if stamp else None
+    finding['source_task'] = next(iter(tasks)) if len(tasks) == 1 else None
+    finding.setdefault('needs_review', item.get('needs_review') is True)
+
+    # A bare INFO count comparison alone never proves a failure. Do not apply
+    # this correction to errors, other messages, stack traces or multiple sources.
+    if len(texts) != 1 or finding['error_record_count'] or not (body := INFO_BODY.fullmatch(texts[0])):
+        return
+    message = body[1].rstrip('。')
+    if task := TASK_ID.match(message):
+        message = message[task.end():].lstrip(' ，,')
+    match = BALANCE.fullmatch(message)
+    if not match or not (balance := balance_fact(message)):
+        return
+    incoming, written, skipped = balance
+    unit = match[2]
+    gap = incoming - written - (skipped or 0)
+    if gap:
+        note = '未注明跳过或过滤数量' if skipped is None else f'已计入跳过或过滤的 {skipped} {unit}'
+        finding['summary'] = f'还有 {abs(gap)} {unit}差额待核对（{note}），请检查处理记录。'
+    elif skipped and finding.get('represented_records', 1) == 1 and LOSS_CLAIM.fullmatch(finding['summary']):
+        # Exclude only a standalone loss claim contradicted by explicit filtering.
+        # Keep the original judgment and its line in the segment for inspection.
+        finding['exclusion_reason'] = f'原文数量相符，{incoming} {unit}中完成 {written} {unit}，跳过或过滤 {skipped} {unit}。'
+        finding['review_lines'] = finding['lines'].copy()
+        return
+    elif finding['kind'] == '明确错误' or LOSS_CLAIM.fullmatch(finding['summary']):
+        finding['summary'] = '这条记录的数量能对上，无法据此认定有数据缺失。'
+    finding.update(kind='待确认线索', severity='待确认')
 
 
 def task_key(sample):
@@ -154,6 +196,15 @@ class BusinessObservations:
                         self.margin_example = example
                     if self.latest_margin_example is None or abs(amount) >= abs(self.latest_margin_example[0]):
                         self.latest_margin_example = example
+
+    def related_lines(self):
+        """Keep the exact same-source pairs, even when their values are not extrema."""
+        pairs = [(field, output[1] if output else None) for _, _, field, output in self.field_examples]
+        if self.margin_example:
+            pairs.append(self.margin_example[1:])
+            if self.latest_margin_example and self.latest_margin_example != self.margin_example:
+                pairs.append(self.latest_margin_example[1:])
+        return {record[0]: f'P{index}' for index, pair in enumerate(pairs, 1) for record in pair if record}
 
     def findings(self, transform):
         results = []

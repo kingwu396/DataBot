@@ -179,7 +179,8 @@ onUnmounted(() => clearTimeout(timer))
           <div v-if="linkedFinding && job?.result?.agents" class="example">
             <template v-if="linkedIssue">
               <strong>{{linkedIssue.id}} · {{linkedIssue.summary}}</strong>
-              <p class="hint">告警关联的日志证据</p>
+              <p class="hint">{{linkedIssue.severity}} · 告警关联的日志证据</p>
+              <p v-if="linkedIssue.severity_note">{{linkedIssue.severity_note}}</p>
               <pre>{{linkedIssue.evidence}}</pre>
               <a v-if="linkedIssue.evidence_verified && job.result.evidence_backup?.status === 'completed'"
                 :href="`/api/analyses/${job.id}/findings/${linkedIssue.id}/evidence`">下载此异常的证据 ZIP</a>
@@ -209,7 +210,7 @@ onUnmounted(() => clearTimeout(timer))
               <div v-if="job.result.agents.brief?.length">
                 <h3>建议先查这些问题</h3>
                 <div v-for="item in job.result.agents.brief" :key="item.id" class="example">
-                  <strong>{{item.id}} · {{item.summary}}</strong>
+                  <strong><span v-if="item.severity === '严重'" class="error">【严重】</span>{{item.id}} · {{item.summary}}</strong>
                   <p>{{item.next_step}}</p>
                   <template v-if="job.result.evidence_backup?.status === 'completed'">
                     <a :href="`/api/analyses/${job.id}/findings/${item.id}/evidence`">下载 {{item.id}} 原文</a>
@@ -236,7 +237,13 @@ onUnmounted(() => clearTimeout(timer))
                 <summary>查看异常识别 Agent 的发现（{{job.result.agents.recognition.findings.length}} 条）</summary>
                 <p class="hint"><span v-if="job.result.agents.recognition.elapsed != null">识别耗时 {{job.result.agents.recognition.elapsed}} 秒。</span><span v-if="job.result.agents.recognition.note">{{job.result.agents.recognition.note}}。</span><span v-if="job.result.agents.recognition.omitted_findings">另有 {{job.result.agents.recognition.omitted_findings}} 条识别结果未纳入后续分析。</span></p>
                 <p v-if="!job.result.agents.recognition.findings.length" class="hint">已处理范围内未识别到异常。</p>
-                <div v-for="(finding, index) in job.result.agents.recognition.findings" :key="index" class="example"><strong><span v-if="finding.id">{{finding.id}} · </span>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · <template v-if="finding.business_observation">原文核对</template><template v-else>{{job.result.agents.recognition.mode === 'summary' ? '摘要批次' : '片段'}} {{finding.chunk}}</template> · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span><span v-if="finding.error_record_count > 0"> · 引用的报错记录 {{finding.error_record_count}} 条</span><span v-if="finding.occurrences > 1"> · 引用原始记录 {{finding.occurrences}} 条</span><span v-if="finding.represented_records > finding.occurrences"> · 所引摘要组含 {{finding.represented_records.toLocaleString()}} 条日志</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div>
+                <div v-for="finding in job.result.agents.recognition.findings" :key="finding.id" class="example">
+                  <p v-if="finding.severity_note" class="hint">{{finding.severity_note}}</p>
+                  <details v-if="finding.source_ids?.length" class="hint">
+                    <summary>查看 {{finding.source_ids.length}} 条来源编号</summary>
+                    <p>{{finding.source_ids.join('、')}}</p>
+                  </details>
+                  <strong><span v-if="finding.id">{{finding.id}} · </span>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · <template v-if="finding.business_observation">原文核对</template><template v-else>{{job.result.agents.recognition.mode === 'summary' ? '摘要批次' : '片段'}} {{finding.chunk}}</template> · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span><span v-if="finding.error_record_count > 0"> · 引用的报错记录 {{finding.error_record_count}} 条</span><span v-if="finding.occurrences > 1"> · 引用原始记录 {{finding.occurrences}} 条</span><span v-if="finding.represented_records > finding.occurrences"> · 所引摘要组含 {{finding.represented_records.toLocaleString()}} 条日志</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div>
               </details>
             </template>
             <details class="result-details">

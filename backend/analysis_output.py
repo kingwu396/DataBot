@@ -1,7 +1,7 @@
 """Validate concise model advice and render it with program-owned evidence."""
 import re
 
-from evidence import EXPORT_FAILURE, MISSING_MODULE
+from evidence import EXPORT_FAILURE, MISSING_MODULE, priority
 
 
 def clean(value, maximum):
@@ -13,12 +13,13 @@ def clean(value, maximum):
 def validate_report(value, findings):
     issues = value.get('issues')
     expected = {item['id'] for item in findings}
-    if not isinstance(issues, list) or len(issues) != len(expected):
+    if not isinstance(issues, list) or len(issues) != len(expected) or len(expected) != len(findings):
         raise RuntimeError('问题分析 Agent 未覆盖要求分析的问题')
     seen = set()
     result = []
     for issue in issues:
-        if not isinstance(issue, dict) or issue.get('finding_id') not in expected or issue['finding_id'] in seen:
+        if (not isinstance(issue, dict) or not isinstance(issue.get('finding_id'), str)
+                or issue['finding_id'] not in expected or issue['finding_id'] in seen):
             raise RuntimeError('问题分析 Agent 返回的问题编号无效')
         seen.add(issue['finding_id'])
         result.append({'finding_id': issue['finding_id'], 'possible_cause': clean(issue.get('possible_cause'), 120),
@@ -34,14 +35,14 @@ def escape(text):
 def build_brief(report, findings, line_offset):
     by_id = {item['id']: item for item in findings}
     groups = {}
-    for issue in report['issues']:
+    for issue in sorted(report['issues'], key=lambda row: priority(by_id[row['finding_id']])):
         finding = by_id[issue['finding_id']]
         identifier = finding['id']
         evidence = finding['evidence']
         failure = EXPORT_FAILURE.search(evidence) if finding['kind'] == '明确错误' else None
         missing_module = MISSING_MODULE.search(failure[0]) if failure else None
         module = missing_module[1] if missing_module else None
-        key = ('export_module', module) if module else ('finding', identifier)
+        key = ('export_module', module, priority(finding)) if module else ('finding', identifier)
         line = finding.get('source_line', finding['line']) + line_offset
         if key in groups:
             groups[key]['related_ids'].append(identifier)
@@ -54,7 +55,9 @@ def build_brief(report, findings, line_offset):
             action = f'先看日志第 {line} 行和后续结果行数，再对照这次输入的必填列，找出具体缺哪些。'
         elif finding.get('business_observation') == 'margin_standard':
             action = f'先看日志第 {line} 行起的标准和差值，再按同一组织查标准表，确认零是实际值还是默认值。'
-        groups[key] = {'id': identifier, 'summary': finding['summary'], 'next_step': action, 'related_ids': []}
+        groups[key] = {'id': identifier, 'severity': finding['severity'] if finding['kind'] == '明确错误' else None,
+                       'summary': finding['summary'],
+                       'next_step': action, 'related_ids': []}
     return list(groups.values())[:3]
 
 
@@ -72,8 +75,12 @@ def render_report(report, findings, complete, *, summary=False, line_offset=0, i
     lines.append('先查看明确错误，再核查待确认线索；证据可定位不代表原因和影响已经证实。')
     for issue in report['issues']:
         finding = by_id[issue['finding_id']]
-        lines.extend(['', f"### {escape(finding['id'])} · {escape(finding['kind'])}", escape(finding['summary']),
-                      f"- 日志证据：第 {', '.join(str(line + line_offset) for line in finding['lines'][:8])} 行（完整引用见下方识别结果）"])
+        cited = list(dict.fromkeys([finding['line'], *finding['lines'][:8]]))[:8]
+        lines.extend(['', f"### {escape(finding['id'])} · {escape(finding['kind'])} · {escape(finding['severity'])}",
+                      escape(finding['summary']),
+                      f"- 日志证据：第 {', '.join(str(line + line_offset) for line in cited)} 行（完整引用见下方识别结果）"])
+        if finding.get('severity_note'):
+            lines.append('- 分级依据：' + escape(finding['severity_note']))
         if finding.get('error_record_count'):
             lines.append(f"- 引用的报错记录：{finding['error_record_count']} 条")
         for count in finding.get('verified_counts', []):

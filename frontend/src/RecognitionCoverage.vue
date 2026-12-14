@@ -16,10 +16,31 @@ defineProps({
     模型原文覆盖 {{formatSize(recognition.processed_bytes)}} / {{formatSize(recognition.total_bytes)}}，
     共 {{recognition.chunks}} 个片段。
   </p>
+  <p v-if="recognition.tier_groups" class="hint">
+    摘要共 {{recognition.total_groups.toLocaleString()}} 组，按检查顺序分为故障候选 {{recognition.tier_groups['故障候选'] || 0}} 组、
+    业务线索 {{recognition.tier_groups['业务线索'] || 0}} 组、常规记录 {{recognition.tier_groups['常规'] || 0}} 组。
+    分组只决定检查顺序，实际异常见模型判断。
+  </p>
   <p v-if="recognition.review?.requested" class="hint">
     原文复核 {{recognition.review.checked}} / {{recognition.review.requested}} 项，
     {{recognition.review.excluded}} 项已排除，{{recognition.review.pending}} 项待确认。
   </p>
+  <p v-if="recognition.analysis_progress" class="hint">
+    <span v-if="recognition.cited_records != null">首次识别共引用 {{recognition.cited_records.toLocaleString()}} 条不同原文。</span>
+    模型发现 {{recognition.source_count}} 条，另有本地线索 {{recognition.local_count}} 条。
+    复核合并后，已分析 {{recognition.analysis_progress.analyzed}} / {{recognition.analysis_progress.total}} 个问题。
+    <span v-if="recognition.analysis_progress.analyzed < recognition.analysis_progress.total">
+      剩余 {{recognition.analysis_progress.total - recognition.analysis_progress.analyzed}} 个。
+    </span>
+  </p>
+  <details v-if="recognition.analysis_progress?.completed_issues?.length" class="result-details">
+    <summary>查看中断前已分析的问题</summary>
+    <div v-for="item in recognition.analysis_progress.completed_issues" :key="item.finding_id" class="example">
+      <strong>{{item.finding_id}} · 待确认原因</strong>
+      <p>{{item.possible_cause}}</p>
+      <p>建议先做这一步：{{item.next_step}}</p>
+    </div>
+  </details>
   <details v-if="recognition.checked_counts?.length" class="result-details">
     <summary>查看本机核对的整组计数</summary>
     <p v-for="item in recognition.checked_counts" :key="item.source_line + item.metric" class="hint">

@@ -11,8 +11,26 @@ const labels = {completed: '识别成功', failed: '识别失败', running: '识
     <div v-for="segment in recognition.segments" :key="segment.number" class="example">
       <strong>{{recognition.mode === 'summary' ? '摘要批次' : '片段'}} {{segment.number}} · {{labels[segment.status] || segment.status}}</strong>
       <p class="hint"><span v-if="recognition.mode === 'summary'">{{segment.group_count}} 组摘要<span v-if="segment.first_ref_line != null"> · 引用范围第 {{segment.first_ref_line}}～{{segment.last_ref_line}} 行</span></span><span v-else>字节 {{segment.start_byte}}～{{segment.end_byte}} · 从第 {{segment.start_line}} 行开始</span> · 调用 {{segment.attempts}} 次<span v-if="segment.error"> · {{segment.error}}</span></p>
-      <p v-if="segment.status === 'completed' && !segment.findings.length" class="hint">此片段未识别到异常。</p>
-      <div v-for="(finding, index) in segment.findings" :key="index"><strong>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div>
+      <p v-if="segment.status === 'completed' && !segment.findings.length && !segment.excluded_findings?.length" class="hint">此片段未识别到异常。</p>
+      <p v-for="item in segment.excluded_findings" :key="item.source_id" class="hint">
+        {{item.source_id}} · 第 {{item.line}} 行「{{item.summary}}」已排除。{{item.exclusion_reason}}（第 {{item.review_lines.join('、')}} 行）。
+      </p>
+      <div v-for="(finding, index) in segment.findings" :key="index">
+        <strong>{{finding.summary}}</strong>
+        <p class="hint">
+          <span v-if="finding.source_id">{{finding.source_id}}<span v-if="finding.finding_id"> → {{finding.finding_id}}</span> · </span>
+          {{finding.severity}} · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}
+          <span v-if="finding.line != null"> · 第 {{finding.line}} 行</span>
+        </p>
+        <p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p>
+        <p v-if="'source_time' in finding" class="hint">
+          首条引用时间 {{finding.source_time || '未知'}} · 任务 {{finding.source_task || '未知'}}
+          <span v-if="finding.review_status"> · {{finding.review_status}}</span>
+          <span v-else-if="finding.needs_review"> · 待复核</span>
+        </p>
+        <pre>{{finding.evidence}}</pre>
+        <small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small>
+      </div>
       <p v-if="segment.omitted_findings" class="hint">此片段还有 {{segment.omitted_findings}} 条线索未保存。</p>
     </div>
     <p v-if="recognition.unprocessed_from != null" class="error">未开始识别的范围：字节 {{recognition.unprocessed_from}}～{{recognition.source_end_byte ?? recognition.total_bytes}}。</p>

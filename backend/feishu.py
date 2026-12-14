@@ -68,9 +68,11 @@ def message_text(row, project, should_redact):
             continue
         matched = LOG_TIME.search(finding.get('evidence', ''))
         timestamp = matched[1] if matched else '原文未提供可核对时间'
-        locations = '、'.join(str(number) for number in finding.get('lines', [])[:5] if type(number) is int)
+        cited = dict.fromkeys([finding.get('line'), *finding.get('lines', [])[:5]])
+        locations = '、'.join([str(number) for number in cited if type(number) is int][:5])
+        urgent = '【严重】' if finding.get('severity') == '严重' and finding.get('kind') == '明确错误' else ''
         evidence = f"{row['id'][:12]}/{reference}" + (f'（原文第 {locations} 行）' if locations else '')
-        lines += ['', f'异常时间：{timestamp}', f"问题：{plain_field(item.get('summary', ''), 240, should_redact)}",
+        lines += ['', f'异常时间：{timestamp}', f"问题：{urgent}{plain_field(item.get('summary', ''), 240, should_redact)}",
                   f"排查建议：{plain_field(item.get('next_step', ''), 160, should_redact)}", f'证据编号：{evidence}']
         link = result_link(row['id'], reference)
         if link:

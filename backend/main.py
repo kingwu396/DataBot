@@ -197,7 +197,8 @@ def process(job_id, path, delete_after, config, inspection=None):
         identity = source_identity(path)
         observations = BusinessObservations()
         result = scan_log(path, deadline, observations)
-        config = {**config, 'business_findings': observations.findings(redact_sample if config['redact'] else str)}
+        config = {**config, 'business_findings': observations.findings(redact_sample if config['redact'] else str),
+                  'related_lines': observations.related_lines()}
         result['scan_elapsed'] = round(time.monotonic() - start, 2)
         result['note'] = '规则扫描仅作辅助；两个 Agent 的分析状态见下方。'
         update(job_id, result=result_json())
