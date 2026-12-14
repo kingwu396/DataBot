@@ -1,12 +1,16 @@
 import asyncio
+import io
 import json
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
 from contextlib import ExitStack
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 from zipfile import ZipFile
 
 import main
@@ -247,6 +251,56 @@ class SummaryJobTests(unittest.TestCase):
         self.assertEqual(recognition['review']['excluded'], 1)
         self.assertFalse(recognition['findings'])
 
+    def test_logged_business_observations_reach_analysis_and_archive(self):
+        self.source.write_text(
+            '2026-12-02 09:58:00 data_handler.py[line:1709] INFO: 缺失字段: 2 个\n'
+            '2026-12-02 09:58:01 data_handler.py[line:1442] INFO: 鸡群粒度结果处理完成，共生成 744 行数据\n'
+            '2026-12-02 09:58:02 data_handler.py[line:1849] INFO: 77天毛利标准: 0.0000 元/只\n'
+            '2026-12-02 09:58:02 data_handler.py[line:1850] INFO: 毛利匹配差: 3.7530 元/只\n'
+            '2026-12-02 09:58:03 data_handler.py[line:1849] INFO: 77天毛利标准: 0.0000 元/只\n'
+            '2026-12-02 09:58:03 data_handler.py[line:1850] INFO: 毛利匹配差: 0.0000 元/只\n', encoding='utf-8')
+
+        def model(config, system, user, timeout):
+            if system != agents.ANALYZE_SYSTEM:
+                return '{"findings":[]}'
+            inputs = json.loads(user.split('\n', 1)[1])
+            self.assertEqual([item['lines'] for item in inputs], [[1, 2], [3, 4]])
+            return json.dumps({'issues': [
+                {'finding_id': item['id'], 'possible_cause': '待确认', 'next_step': '查对应的输入'}
+                for item in inputs
+            ]})
+
+        for mode in ('summary', 'raw'):
+            with self.subTest(mode=mode), patch.object(agents, 'call_model', side_effect=model):
+                job = main.new_job(self.source.name)
+                main.process(job, self.source, False, {**self.config, 'mode': mode})
+                row = main.get_analysis(job)
+                self.assertEqual(row['status'], 'completed', row['error'])
+                findings = row['result']['agents']['recognition']['findings']
+                self.assertEqual([f['kind'] for f in findings], ['待确认线索', '待确认线索'])
+                with ZipFile(main.download_evidence(job).path) as archive:
+                    self.assertEqual(set(archive.namelist()), {f'line-{i}.log' for i in range(1, 5)} | {'manifest.json'})
+
+    def test_pricing_review_uses_only_completion_of_the_same_run(self):
+        self.source.write_text(
+            '2026-12-02 09:58:00 prebreed_pricing_constraints.py[line:305] INFO: 开始构建recovery_price养前定价约束\n'
+            '2026-12-02 09:58:01 prebreed_pricing_constraints.py[line:189] INFO: recovery_price变量匹配统计:\n'
+            '2026-12-02 09:58:02 prebreed_pricing_constraints.py[line:190] INFO: 总变量数: 10\n'
+            '2026-12-02 10:01:00 prebreed_pricing_constraints.py[line:440] INFO: recovery_price养前定价约束构建完成\n'
+            '2026-12-02 10:41:00 prebreed_pricing_constraints.py[line:305] INFO: 开始构建recovery_price养前定价约束\n'
+            '2026-12-02 10:42:00 prebreed_pricing_constraints.py[line:440] INFO: recovery_price养前定价约束构建完成\n',
+            encoding='utf-8')
+        directory = self.data / 'pricing'
+        summary_agents.build_preview(self.source, directory, retain_details=True)
+        _, batches, _ = summary_agents.read_batches(directory / 'model_preview.jsonl')
+        pairs = {(refs[row['task_start_ref']].line, refs[row['task_finish_ref']].line)
+                 for body, refs, _ in batches for row in map(json.loads, body.splitlines()) if 'task_finish_ref' in row}
+        self.assertEqual(pairs, {(1, 4), (5, 6)})
+        with sqlite3.connect(directory / 'original_positions.sqlite3') as db, self.source.open('rb') as source:
+            records, completed = summary_review.review_records(db, source, [1, 3], str)
+        self.assertEqual(completed, {4})
+        self.assertNotIn(6, records)
+
     def test_recognition_deadline_releases_job_before_stalled_model(self):
         release = threading.Event()
         called = threading.Event()
@@ -270,3 +324,120 @@ class SummaryJobTests(unittest.TestCase):
         self.assertEqual(row['status'], 'failed')
         self.assertEqual(row['result']['recognition_progress']['processed_batches'], 0)
         self.assertRegex(row['result']['recognition_progress']['segments'][0]['error'], '截止时间|时间限制')
+
+    def test_model_transport_timeout_retries_and_request_rejection_does_not(self):
+        scenarios = ((TimeoutError('模拟读超时'), 3, '超时'), (HTTPError(
+            'https://model.example/v1/chat/completions', 401, 'Unauthorized', {}, None), 1, 'HTTP 401'))
+        for mode in ('raw', 'summary'):
+            for error, attempts, message in scenarios:
+                with (
+                    self.subTest(mode=mode, message=message),
+                    patch.object(agents, 'build_opener') as opener,
+                    patch.object(agents.time, 'sleep'),
+                ):
+                    transport = opener.return_value.open
+                    transport.side_effect = error
+                    job = main.new_job(self.source.name)
+                    main.process(job, self.source, False, {**self.config, 'mode': mode,
+                                                          'base_url': 'https://model.example/v1'})
+                    row = main.get_analysis(job)
+                    self.assertEqual(row['status'], 'failed')
+                    self.assertIn(message, row['error'])
+                    segment, = row['result']['recognition_progress']['segments']
+                    self.assertEqual(segment['attempts'], attempts)
+                    self.assertEqual(transport.call_count, attempts)
+
+    def test_summary_keeps_other_batches_when_model_response_is_incomplete(self):
+        self.source.write_text(''.join(
+            f'2026-12-02 09:58:00 sync.py[line:{i}] ERROR: 事件{marker}\n'
+            for i, marker in enumerate(('甲', '乙', '丙'), 1)), encoding='utf-8')
+
+        class TruncatedResponse(io.BytesIO):
+            def read(self, *args):
+                raise IncompleteRead(b'{"choices":', 2)
+
+        def open_model(request, timeout):
+            system, user = [message['content'] for message in json.loads(request.data)['messages']]
+            if system == summary_agents.IDENTIFY_SUMMARY:
+                row = json.loads(user.splitlines()[1])
+                if '事件乙' in row['sample']:
+                    return TruncatedResponse()
+                output = {'findings': [{'summary': row['sample'], 'refs': [row['ref']],
+                                        'kind': '明确错误', 'severity': '一般'}]}
+            else:
+                output = {'issues': [{'finding_id': item['id'], 'possible_cause': '待确认',
+                                      'next_step': '核对输入'} for item in json.loads(user.split('\n', 1)[1])]}
+            return io.BytesIO(json.dumps({'choices': [{'message': {'content': json.dumps(output)}}]}).encode())
+
+        with (
+            patch.object(summary_agents, 'MAX_BATCH_REFS', 1),
+            patch.object(agents, 'build_opener') as opener,
+            patch.object(agents.time, 'sleep'),
+        ):
+            opener.return_value.open.side_effect = open_model
+            main.process(self.job, self.source, False, {**self.config, 'base_url': 'https://model.example/v1'})
+        row = main.get_analysis(self.job)
+        self.assertEqual(row['status'], 'partial', row['error'])
+        progress = row['result']['recognition_progress']
+        self.assertEqual([segment['status'] for segment in progress['segments']], ['completed', 'failed', 'completed'])
+        self.assertEqual(progress['segments'][1]['attempts'], 3)
+        self.assertIn('IncompleteRead', progress['segments'][1]['error'])
+        self.assertEqual([item['line'] for item in progress['findings']], [1, 3])
+        with ZipFile(main.download_evidence(self.job).path) as archive:
+            self.assertEqual(set(archive.namelist()), {'line-1.log', 'line-3.log', 'manifest.json'})
+
+    def test_ollama_length_reply_with_valid_json_splits_before_completing(self):
+        self.source.write_text(
+            '2026-12-02 09:58:00 a.py[line:1] ERROR: 事件甲\n'
+            '2026-12-02 09:58:01 b.py[line:2] ERROR: 事件乙\n', encoding='utf-8')
+        inputs = []
+
+        def open_model(request, timeout):
+            payload = json.loads(request.data)
+            user = payload['messages'][1]['content']
+            rows = [json.loads(text) for text in user.splitlines()[1:]]
+            inputs.append((payload, rows))
+            reason = 'length' if len(rows) == 2 else 'stop'
+            return io.BytesIO(json.dumps({'done': True, 'done_reason': reason,
+                                         'message': {'content': '{"findings":[]}'}}).encode())
+
+        with patch.object(agents, 'build_opener') as opener:
+            opener.return_value.open.side_effect = open_model
+            main.process(self.job, self.source, False, {**self.config, 'provider': 'ollama',
+                                                      'base_url': 'http://localhost:11434'})
+        row = main.get_analysis(self.job)
+        progress = row['result']['recognition_progress']
+        self.assertEqual(row['status'], 'completed', row['error'])
+        self.assertEqual([len(rows) for _, rows in inputs], [2, 1, 1])
+        self.assertTrue(all(p['truncate'] is False and p['shift'] is False for p, _ in inputs))
+        self.assertEqual(progress['processed_groups'], 2)
+
+    def test_unrecoverable_deepseek_truncation_preserves_incremental_range(self):
+        self.source.write_text('2026-12-02 09:58:00 a.py[line:1] ERROR: 事件甲\n', encoding='utf-8')
+        response = {'choices': [{'finish_reason': 'length', 'message': {'content': '{"findings":[]}'}}]}
+        job = main.new_job(self.source.name, incremental=True)
+        with patch.object(agents, 'build_opener') as opener:
+            send = opener.return_value.open
+            send.return_value = io.BytesIO(json.dumps(response).encode())
+            main.inspect_file(job, self.source, {**self.config, 'base_url':'https://api.deepseek.com'})
+            send.assert_called_once()
+        row = main.get_analysis(job)
+        self.assertEqual(row['status'], 'failed')
+        self.assertIn('截断', row['error'])
+        progress = row['result']['recognition_progress']
+        self.assertFalse(progress['complete'])
+        self.assertEqual(progress['processed_batches'], 0)
+        with main.connect() as db:
+            state = json.loads(db.execute('SELECT state FROM inspection_checkpoints').fetchone()[0])
+            self.assertIn('pending', state)
+            self.assertNotIn('checkpoint', state)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM alert_inputs').fetchone()[0], 0)
+
+    def test_ollama_context_rejection_is_a_length_error(self):
+        config = {**self.config, 'provider': 'ollama', 'base_url': 'http://localhost:11434'}
+        response = io.BytesIO(b'{"error":"request exceeds the available context size (2048 tokens)"}')
+        with patch.object(agents, 'build_opener') as opener:
+            opener.return_value.open.side_effect = HTTPError(
+                config['base_url'] + '/api/chat', 400, 'Bad Request', {}, response)
+            with self.assertRaises(agents.ModelLengthError):
+                agents.call_model(config, 'Test system.', 'Test input.', 1)

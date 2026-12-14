@@ -39,6 +39,8 @@ class Group:
     ranges: list = field(default_factory=list)
     task: str | None = None
     task_line: int | None = None
+    task_start: int | None = None
+    task_finish: int | None = None
     details: list = field(default_factory=list)
     counts: dict = field(default_factory=dict)
     mismatch_count: int = 0
@@ -70,6 +72,8 @@ class Group:
                 row['template'] = self.template
         if self.task:
             row.update(task=self.task, task_line=self.task_line)
+        if self.task_finish is not None:
+            row.update(task_start=self.task_start, task_finish=self.task_finish)
         complete_counts = {name: values for name, values in self.counts.items()
                            if values['zero'] + values['positive'] == self.count}
         if complete_counts:
@@ -245,15 +249,17 @@ def build_preview(path, output_dir, *, window_minutes=10, batch_bytes=48_000, tr
             db.execute('CREATE TABLE task_positions (task TEXT, line INTEGER PRIMARY KEY)')
         for line, begin, end, stamp, raw in records(source):
             key, sample, values = prepare_record(stamp, raw, window_minutes)
-            task, task_line = pricing.read(sample, line) if retain_details else (None, None)
+            task, task_line, task_start = pricing.read(sample, line) if retain_details else (None, None, None)
             task_id = task_key(sample) if retain_details else None
+            if task_start is not None:
+                task_id = f'pricing:{task_start}'
             if task_id and task is None:
                 task = task_aliases.setdefault(task_id, f'任务{len(task_aliases) + 1}')
             if task is not None:
                 key = (*key, task, task_line)
             group = groups.get(key)
             if group is None:
-                group = Group(len(groups) + 1, *key[:3], line, sample, task=task, task_line=task_line)
+                group = Group(len(groups) + 1, *key[:3], line, sample, task=task, task_line=task_line, task_start=task_start)
                 groups[key] = group
             group.add(line, values)
             if retain_details:
@@ -298,6 +304,8 @@ def build_preview(path, output_dir, *, window_minutes=10, batch_bytes=48_000, tr
             db.execute('CREATE INDEX task_positions_key ON task_positions(task, line)')
     if source_identity(path) != before or scanned_bytes != before[2]:
         raise RuntimeError('扫描期间源文件发生变化，结果不可用于验收')
+    for group in groups.values():
+        group.task_finish = pricing.completed.get(group.task_start)
     checked_lines = {}
     with sqlite3.connect(output_dir / 'original_positions.sqlite3') as db, path.open('rb') as source:
         def numeric_source_safe(line):

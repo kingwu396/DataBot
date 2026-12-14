@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from datetime import datetime
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import URLError
@@ -169,6 +170,31 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(self.network.call_count, 1)
         self.assertEqual(main.get_alerts()['deliveries'][0]['kind'], 'recovery')
 
+    def test_confirmed_export_failure_remains_eligible_when_impact_is_pending(self):
+        self.configure()
+        def model(config, system, user, timeout):
+            if system == model_agents.IDENTIFY_SYSTEM + model_agents.ALERT_HINTS:
+                refs = re.findall(r'\[(B\d+)\]', user)
+                return json.dumps({'findings': [
+                    {'refs': refs[:2], 'summary': '详情导出失败', 'kind': '明确错误', 'severity': '一般'},
+                    {'refs': refs[2:], 'summary': '疑似缺失', 'kind': '待确认线索', 'severity': '一般'},
+                ]})
+            return fake_model(config, system, user, timeout)
+
+        with patch.object(model_agents, 'call_model', side_effect=model):
+            row = self.inspect(log("导出约束详情失败: No module named 'config.config'", 'WARNING'),
+                               log('约束添加成功', 'INFO'),
+                               log('可能没有完成', 'INFO'))
+        with main.connect() as db:
+            for finding in row['result']['agents']['recognition']['findings']:
+                finding['review_status'] = '待确认'
+            db.execute('UPDATE analyses SET result=? WHERE id=?', (json.dumps(row['result']), row['id']))
+        self.tick()
+        cases = main.get_alerts()['cases']
+        self.assertEqual([case['evidence_id'] for case in cases], ['F1'])
+        self.tick(3600)
+        self.assertIn('详情导出失败', self.sent_text())
+
     def test_digest_uses_beijing_time_and_only_new_supported_hints(self):
         self.configure()
         self.inspect(log('磁盘空间低于提醒阈值', 'WARNING'), log('待核对数据', 'WARNING'))
@@ -203,6 +229,39 @@ class AlertTests(unittest.TestCase):
         self.tick(60)
         self.assertEqual(self.network.call_count, 2)
         self.assertNotIn(HOOK, json.dumps(main.get_alerts()))
+
+    def test_truncated_feishu_response_is_unknown_without_restart(self):
+        class TruncatedResponse(io.BytesIO):
+            def read(self, *args):
+                raise IncompleteRead(b'{"code":', 2)
+
+        self.configure()
+        self.inspect(log('关键任务整体失败', 'CRITICAL'))
+        self.network.side_effect = [TruncatedResponse()]
+        self.tick()
+        delivery, = main.get_alerts()['deliveries']
+        self.assertEqual((delivery['status'], delivery['attempts']), ('unknown', 1))
+        self.assertIn('检查群消息', delivery['error'])
+        with self.assertRaises(HTTPException) as retry:
+            main.retry_alert_delivery(delivery['id'])
+        self.assertEqual(retry.exception.status_code, 409)
+        self.restart()
+        self.tick(60)
+        self.network.assert_called_once()
+
+    def test_restart_during_feishu_send_marks_unknown_without_resending(self):
+        self.configure()
+        self.inspect(log('关键任务整体失败', 'CRITICAL'))
+        self.network.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.assertEqual(main.get_alerts()['deliveries'][0]['status'], 'sending')
+        self.restart()
+        self.tick(60)
+        delivery, = main.get_alerts()['deliveries']
+        self.assertEqual((delivery['status'], delivery['attempts']), ('unknown', 1))
+        self.assertIn('服务发送时重启', delivery['error'])
+        self.network.assert_called_once()
 
     def test_profile_changes_do_not_retarget_pending_messages(self):
         self.configure()
@@ -258,3 +317,53 @@ class AlertTests(unittest.TestCase):
             self.assertNotIn('另一项失败', raw)
         with self.assertRaises(HTTPException):
             main.download_finding_evidence(result['id'], 'F999')
+
+    def test_removing_queued_analysis_from_history_keeps_delivery_and_evidence(self):
+        self.configure()
+        row = self.inspect(log('导入文件失败'), log('仍待核对的数据', 'WARNING', location=43))
+        job_id = row['id']
+        ordinary = main.new_job('ordinary.log')
+        main.update(ordinary, status='failed')
+        result = main.delete_analyses(main.DeleteAnalysesRequest(ids=[job_id, ordinary]))
+        self.assertEqual(result, {'deleted': 1, 'archived': 1})
+        self.assertNotIn(job_id, {entry['id'] for entry in main.history()})
+        with self.assertRaises(HTTPException) as deleted:
+            main.get_analysis(ordinary)
+        self.assertEqual(deleted.exception.status_code, 404)
+
+        self.restart()
+        self.tick(3599)
+        self.network.assert_not_called()
+        self.tick(1)
+        self.tick()
+        self.assertEqual(self.network.call_count, 1)
+        self.assertIn(feishu.result_link(job_id, 'F1'), self.sent_text())
+        self.assertTrue(main.get_analysis(job_id)['archived'])
+        response = main.download_finding_evidence(job_id, 'F1')
+        with ZipFile(io.BytesIO(response.body)) as archive:
+            manifest = json.loads(archive.read('manifest.json'))
+            self.assertEqual(len(manifest['records']), 1)
+            self.assertIn('导入文件失败', archive.read(manifest['records'][0]['file']).decode())
+
+    def test_old_sent_link_survives_when_case_has_moved_to_new_analysis(self):
+        self.configure()
+        old = self.inspect(log('关键导入整体失败', 'CRITICAL'))
+        self.tick()
+        self.assertIn(feishu.result_link(old['id'], 'F1'), self.sent_text())
+        new = self.inspect(log('关键导入整体失败', 'CRITICAL'))
+        self.tick(1)
+        current, = main.get_alerts()['cases']
+        self.assertEqual(current['analysis_id'], new['id'])
+        self.assertEqual(self.network.call_count, 1)
+        self.assertEqual(main.delete_analyses(main.DeleteAnalysesRequest(ids=[old['id']])),
+                         {'deleted': 0, 'archived': 1})
+        self.assertTrue(main.get_analysis(old['id'])['archived'])
+        self.assertGreater(len(main.download_finding_evidence(old['id'], 'F1').body), 0)
+
+        self.assertEqual(main.delete_analyses(main.DeleteAnalysesRequest(ids=[new['id']])),
+                         {'deleted': 0, 'archived': 1})
+        self.recover(current)
+        self.tick()
+        self.assertEqual(self.network.call_count, 2)
+        self.assertIn(feishu.result_link(new['id'], 'F1'), self.sent_text())
+        self.assertGreater(len(main.download_finding_evidence(new['id'], 'F1').body), 0)

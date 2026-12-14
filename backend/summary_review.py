@@ -8,6 +8,7 @@ import model_agents as agents
 
 MAX_REVIEW_FINDINGS = 8
 MAX_REVIEW_BYTES = 12_000
+REVIEW_PREFIX = '原文复核：\n'
 REVIEW_SECONDS = 45
 MISSING_END = re.compile(r'(?:缺少|未见|未找到|只有|仅有|没有).{0,28}(?:完成|结束|写出|产出)')
 COMPLETED = re.compile(r'成功|(?<!未)完成|正常结束|写出')
@@ -65,6 +66,9 @@ def review_findings(config, segments, db, source, transform, deadline):
     limit = min(deadline, started + REVIEW_SECONDS)
     payload = []
     lookup = {}
+    budget = MAX_REVIEW_BYTES
+    if config['provider'] == 'ollama':
+        budget = min(budget, agents.OLLAMA_REQUEST_BYTES - len((REVIEW_SYSTEM + REVIEW_PREFIX).encode()))
     for segment, finding, missing in candidates:
         finding['review_status'] = '待确认'
         if len(payload) >= MAX_REVIEW_FINDINGS or time.monotonic() >= limit:
@@ -74,14 +78,14 @@ def review_findings(config, segments, db, source, transform, deadline):
         entry = {'id': identifier, 'summary': finding['summary'], 'records': [
             {'ref': f'V{line}', 'text': text, 'same_task_completed': line in closure}
             for line, text in sorted(records.items())]}
-        if len(json.dumps([*payload, entry], ensure_ascii=False).encode()) > MAX_REVIEW_BYTES:
+        if len(json.dumps([*payload, entry], ensure_ascii=False).encode()) > budget:
             continue
         payload.append(entry)
         lookup[identifier] = (segment, finding, set(records), closure, missing)
     if not payload:
         return status
     try:
-        raw = agents.call_before(config, REVIEW_SYSTEM, '原文复核：\n' + json.dumps(payload, ensure_ascii=False), limit)
+        raw = agents.call_before(config, REVIEW_SYSTEM, REVIEW_PREFIX + json.dumps(payload, ensure_ascii=False), limit)
         reviews = agents.read_json_response(raw).get('reviews')
         if not isinstance(reviews, list):
             raise RuntimeError('原文复核响应缺少 reviews')

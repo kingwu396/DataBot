@@ -193,3 +193,36 @@ class FeishuTests(unittest.TestCase):
             network.assert_not_called()
         self.restart()
         self.assertEqual(main.feishu_history(self.job)[0]['status'], 'unknown')
+
+    def test_deleting_ordinary_history_singly_and_in_batches(self):
+        other = [main.new_job('other.log') for _ in range(2)]
+        main.update(other[0], status='partial')
+        main.update(other[1], status='failed')
+        self.assertEqual(main.delete_analyses(main.DeleteAnalysesRequest(ids=[self.job])),
+                         {'deleted': 1, 'archived': 0})
+        self.assertEqual(main.delete_analyses(main.DeleteAnalysesRequest(ids=[*other, other[0]])),
+                         {'deleted': 2, 'archived': 0})
+        self.assertEqual(main.history(), [])
+        for identifier in [self.job, *other]:
+            with self.assertRaises(HTTPException) as deleted:
+                main.get_analysis(identifier)
+            self.assertEqual(deleted.exception.status_code, 404)
+
+    def test_manual_sent_and_unknown_share_remain_readable(self):
+        self.configure()
+        for status in ('sent', 'unknown'):
+            with self.subTest(status=status):
+                self.job = main.new_job('shared.log')
+                main.update(self.job, status='completed', result=json.dumps(analysis_result()))
+                preview = self.preview()
+                self.assertIn(feishu.result_link(self.job, 'F1'), preview['text'])
+                with patch.object(feishu, 'deliver', return_value=(status, None)):
+                    self.assertEqual(self.send(preview)['status'], status)
+                self.assertEqual(main.delete_analyses(main.DeleteAnalysesRequest(ids=[self.job])),
+                                 {'deleted': 0, 'archived': 1})
+                self.assertNotIn(self.job, {entry['id'] for entry in main.history()})
+                self.assertTrue(main.get_analysis(self.job)['archived'])
+                with patch.object(feishu, 'deliver') as receiver, self.assertRaises(HTTPException) as archived:
+                    self.send(preview)
+                self.assertEqual(archived.exception.status_code, 409)
+                receiver.assert_not_called()

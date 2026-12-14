@@ -1,6 +1,8 @@
 """Validate concise model advice and render it with program-owned evidence."""
 import re
 
+from evidence import EXPORT_FAILURE, MISSING_MODULE
+
 
 def clean(value, maximum):
     if not isinstance(value, str) or not value.strip():
@@ -29,6 +31,33 @@ def escape(text):
     return re.sub(r'([\\`*_{}\[\]<>#!|])', r'\\\1', str(text)).replace('\n', ' ')
 
 
+def build_brief(report, findings, line_offset):
+    by_id = {item['id']: item for item in findings}
+    groups = {}
+    for issue in report['issues']:
+        finding = by_id[issue['finding_id']]
+        identifier = finding['id']
+        evidence = finding['evidence']
+        failure = EXPORT_FAILURE.search(evidence) if finding['kind'] == '明确错误' else None
+        missing_module = MISSING_MODULE.search(failure[0]) if failure else None
+        module = missing_module[1] if missing_module else None
+        key = ('export_module', module) if module else ('finding', identifier)
+        line = finding.get('source_line', finding['line']) + line_offset
+        if key in groups:
+            groups[key]['related_ids'].append(identifier)
+            groups[key]['summary'] = f'多处详情导出失败，日志记录缺少 {module} 模块'
+            continue
+        action = issue['next_step']
+        if module:
+            action = f'先看日志第 {line} 行，确认失败的是哪项详情导出，再请维护人检查运行环境能否加载 {module}。'
+        elif finding.get('business_observation') == 'missing_fields':
+            action = f'先看日志第 {line} 行和后续结果行数，再对照这次输入的必填列，找出具体缺哪些。'
+        elif finding.get('business_observation') == 'margin_standard':
+            action = f'先看日志第 {line} 行起的标准和差值，再按同一组织查标准表，确认零是实际值还是默认值。'
+        groups[key] = {'id': identifier, 'summary': finding['summary'], 'next_step': action, 'related_ids': []}
+    return list(groups.values())[:3]
+
+
 def render_report(report, findings, complete, *, summary=False, line_offset=0, incremental=False):
     by_id = {item['id']: item for item in findings}
     if summary:
@@ -51,6 +80,8 @@ def render_report(report, findings, complete, *, summary=False, line_offset=0, i
             lines.append(f"- 本机核对的{escape(count['metric'])}：{count['zero']:,} 条为 0，{count['positive']:,} 条大于 0。")
         if finding.get('review_status'):
             lines.append(f"- 原文复核：{escape(finding['review_status'])}。")
+        if finding.get('business_observation'):
+            lines.append('- 日志中的数值已核对。')
         lines.extend(['- 业务影响：待确认。',
                       '- 待确认原因：' + escape(issue['possible_cause']),
                       '- 先做这一步：' + escape(issue['next_step'])])

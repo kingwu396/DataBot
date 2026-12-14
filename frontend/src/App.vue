@@ -15,6 +15,10 @@ const incremental = ref(false)
 const job = ref(null), history = ref([]), error = ref(''), busy = ref(false)
 const linkedFinding = ref('')
 const linkedIssue = computed(() => job.value?.result?.agents?.recognition?.findings?.find(item => item.id === linkedFinding.value))
+const failureTitle = computed(() => ({
+  backing_up: '异常证据备份未完成',
+  verifying: '巡检位置未确认',
+})[job.value?.result?.failure_stage] || '分析未完成')
 const historyTab = ref('completed'), selectedHistory = ref([]), historyMessage = ref(''), deleting = ref(false)
 const groups = [{id:'completed',label:'分析成功'}, {id:'partial',label:'部分识别'}, {id:'failed',label:'分析失败'}, {id:'active',label:'进行中'}]
 const groupOf = item => ['completed','partial','failed'].includes(item.status) ? item.status : 'active'
@@ -50,12 +54,19 @@ function changeHistoryTab(id) { historyTab.value = id; selectedHistory.value = [
 function selectVisible(event) { selectedHistory.value = event.target.checked ? visibleHistory.value.map(item => item.id) : [] }
 async function deleteHistory(ids) {
   if (!ids.length || deleting.value) return
-  if (!window.confirm(`确定删除 ${ids.length} 条分析记录？删除后无法恢复，原始日志文件不会被删除。`)) return
+  if (!window.confirm(`确定清理 ${ids.length} 条历史记录？普通记录将永久删除，飞书消息或待发告警关联的结果将归档。`)) return
   deleting.value = true; historyMessage.value = ''
   try {
-    await api('/api/analyses/delete', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids})})
+    const {deleted, archived} = await api('/api/analyses/delete', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ids})
+    })
     if (job.value && ids.includes(job.value.id)) job.value = null
-    selectedHistory.value = []; await refreshHistory(); historyMessage.value = `已删除 ${ids.length} 条分析记录。`
+    selectedHistory.value = []
+    await refreshHistory()
+    const changes = []
+    if (deleted) changes.push(`已删除 ${deleted} 条普通记录`)
+    if (archived) changes.push(`已归档 ${archived} 条告警相关记录，原链接仍可打开`)
+    historyMessage.value = changes.join('，') + '。'
   } catch (e) { historyMessage.value = e.message; await refreshHistory() }
   finally { deleting.value = false }
 }
@@ -164,6 +175,7 @@ onUnmounted(() => clearTimeout(timer))
           <button class="primary" :disabled="busy" @click="start">{{busy ? '正在分析…' : source==='existing' && incremental ? '开始巡检' : '开始分析'}}</button><p v-if="error" class="error" role="alert">{{error}}</p>
         </section>
         <section id="analysis-result" class="panel result-panel"><div class="section-title"><div><span class="number">03</span><h2>分析结果</h2></div><p v-if="job">{{job.filename}}<span v-if="job.trigger === 'scheduled'">　定时巡检</span></p></div>
+          <p v-if="job?.archived" class="hint">这条结果已从最近分析移出，可通过原链接查看和下载证据。</p>
           <div v-if="linkedFinding && job?.result?.agents" class="example">
             <template v-if="linkedIssue">
               <strong>{{linkedIssue.id}} · {{linkedIssue.summary}}</strong>
@@ -182,20 +194,37 @@ onUnmounted(() => clearTimeout(timer))
           <div v-if="!job" class="empty"><div class="empty-icon">⌁</div><strong>选择日志，开始第一次分析</strong><p>完成后将在这里显示异常统计与日志片段。</p></div>
           <div v-else-if="job.result?.inspection?.no_new_data" class="empty"><strong>暂无新增完整日志行</strong><p>下一次巡检会从已记录的位置继续。</p></div>
           <div v-else-if="['pending','running','recognizing','analyzing','rewriting','backing_up'].includes(job.status)" class="empty"><div class="spinner"></div><strong>{{job.status==='recognizing' ? '异常识别 Agent 正在识别' : job.status==='analyzing' ? '问题分析 Agent 正在分析' : job.status==='rewriting' ? '正在整理分析结果' : job.status==='backing_up' ? '正在备份异常证据' : '正在扫描日志'}}</strong><RecognitionCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" :format-size="size" /><p>大文件可能需要一些时间，请保持页面打开。</p></div>
-          <div v-else-if="job.status==='failed'"><strong>{{job.result?.failure_stage === 'backing_up' ? '异常证据备份未完成' : '分析未完成'}}</strong><p class="error">{{job.error}}</p><details v-if="job.result?.agents?.analysis" class="result-details"><summary>查看已完成的问题分析</summary><div class="analysis-markdown" v-html="originalAnalysisHtml"></div></details><RecognitionCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" :format-size="size" /><details v-if="job.result?.recognition_progress?.findings?.length" class="result-details"><summary>查看已识别的发现（{{job.result.recognition_progress.findings.length}} 条）</summary><div v-for="(finding, index) in job.result.recognition_progress.findings" :key="index" class="example"><strong><span v-if="finding.id">{{finding.id}} · </span>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div></details><SegmentCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" /></div>
+          <div v-else-if="job.status==='failed'"><strong>{{failureTitle}}</strong><p class="error">{{job.error}}</p><details v-if="job.result?.agents?.analysis" class="result-details"><summary>查看已完成的问题分析</summary><div class="analysis-markdown" v-html="originalAnalysisHtml"></div></details><RecognitionCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" :format-size="size" /><details v-if="job.result?.recognition_progress?.findings?.length" class="result-details"><summary>查看已识别的发现（{{job.result.recognition_progress.findings.length}} 条）</summary><div v-for="(finding, index) in job.result.recognition_progress.findings" :key="index" class="example"><strong><span v-if="finding.id">{{finding.id}} · </span>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div></details><SegmentCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" /></div>
           <div v-else-if="job.result"><div class="result-meta">{{job.status==='partial' ? '部分识别，未覆盖全部日志' : job.result.agents?.recognition.mode === 'summary' ? '摘要分析已完成' : job.result.agents ? '分析已完成' : '规则扫描记录'}} <span>{{job.elapsed}} 秒</span></div><div class="metrics"><div><span>日志记录</span><strong>{{job.result.counts.records.toLocaleString()}}</strong></div><div><span>错误记录</span><strong>{{job.result.counts.error.toLocaleString()}}</strong></div><div><span>警告记录</span><strong>{{job.result.counts.warning.toLocaleString()}}</strong></div></div><p class="hint">规则统计可能重叠；本地展示的片段可能含敏感信息。</p>
             <template v-if="job.result.agents">
               <RecognitionCoverage :recognition="job.result.agents.recognition" :format-size="size" />
               <p v-if="job.result.evidence_backup?.status === 'completed'" class="hint">已备份 {{job.result.evidence_backup.records}} 条原始证据记录。<a :href="`/api/analyses/${job.id}/evidence`">下载证据 ZIP</a>（包含原文）</p>
-              <p v-else-if="job.result.evidence_backup?.status === 'empty'" class="hint">模型没有提供需备份的证据。</p>
+              <p v-else-if="job.result.evidence_backup?.status === 'empty'" class="hint">本次没有需要备份的证据。</p>
               <p v-if="job.result.agents.recognition.note" class="error">{{job.result.agents.recognition.note}}</p>
               <SegmentCoverage :recognition="job.result.agents.recognition" />
               <h3>问题分析 Agent <span v-if="job.result.agents.analysis_elapsed != null">· {{job.result.agents.analysis_elapsed}} 秒</span></h3>
               <p v-if="job.result.agents.presentation_status === 'failed' || job.result.agents.presentation_status === 'skipped'" class="hint">表达优化未完成，当前显示原始分析结果。</p>
               <p v-if="job.result.agents.presentation" class="hint">以下内容由模型整理，请结合原始分析和日志核查。</p>
               <p v-if="job.result.agents.not_analyzed_findings" class="hint">本次详细分析未覆盖全部线索，另 {{job.result.agents.not_analyzed_findings}} 条可在识别结果中查看。</p>
-              <div v-if="job.result.agents.brief?.length"><h3>建议先查这些问题</h3><div v-for="item in job.result.agents.brief" :key="item.id" class="example"><strong>{{item.id}} · {{item.summary}}</strong><p>先做：{{item.next_step}}</p><p class="hint">原因与影响仍需核查，证据见识别结果。</p></div></div>
-              <FeishuSend v-if="job.status==='completed' && job.result.agents.brief?.length" :key="job.id"
+              <div v-if="job.result.agents.brief?.length">
+                <h3>建议先查这些问题</h3>
+                <div v-for="item in job.result.agents.brief" :key="item.id" class="example">
+                  <strong>{{item.id}} · {{item.summary}}</strong>
+                  <p>{{item.next_step}}</p>
+                  <template v-if="job.result.evidence_backup?.status === 'completed'">
+                    <a :href="`/api/analyses/${job.id}/findings/${item.id}/evidence`">下载 {{item.id}} 原文</a>
+                    <details v-if="item.related_ids?.length">
+                      <summary>查看 {{item.related_ids.length}} 条同类证据</summary>
+                      <ul>
+                        <li v-for="id in item.related_ids" :key="id">
+                          <a :href="`/api/analyses/${job.id}/findings/${id}/evidence`">下载 {{id}} 原文</a>
+                        </li>
+                      </ul>
+                    </details>
+                  </template>
+                </div>
+              </div>
+              <FeishuSend v-if="job.status==='completed' && !job.archived && job.result.agents.brief?.length" :key="job.id"
                 :job-id="job.id" :request="api" :settings-version="feishuSettingsVersion" />
               <details><summary>查看完整问题分析和下一步操作</summary><div class="analysis-markdown" v-html="analysisHtml"></div></details>
               <details v-if="job.result.agents.raw_analysis"><summary>查看模型原始返回</summary><pre>{{job.result.agents.raw_analysis}}</pre></details>
@@ -207,7 +236,7 @@ onUnmounted(() => clearTimeout(timer))
                 <summary>查看异常识别 Agent 的发现（{{job.result.agents.recognition.findings.length}} 条）</summary>
                 <p class="hint"><span v-if="job.result.agents.recognition.elapsed != null">识别耗时 {{job.result.agents.recognition.elapsed}} 秒。</span><span v-if="job.result.agents.recognition.note">{{job.result.agents.recognition.note}}。</span><span v-if="job.result.agents.recognition.omitted_findings">另有 {{job.result.agents.recognition.omitted_findings}} 条识别结果未纳入后续分析。</span></p>
                 <p v-if="!job.result.agents.recognition.findings.length" class="hint">已处理范围内未识别到异常。</p>
-                <div v-for="(finding, index) in job.result.agents.recognition.findings" :key="index" class="example"><strong><span v-if="finding.id">{{finding.id}} · </span>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · {{job.result.agents.recognition.mode === 'summary' ? '摘要批次' : '片段'}} {{finding.chunk}} · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span><span v-if="finding.error_record_count > 0"> · 引用的报错记录 {{finding.error_record_count}} 条</span><span v-if="finding.occurrences > 1"> · 引用原始记录 {{finding.occurrences}} 条</span><span v-if="finding.represented_records > finding.occurrences"> · 所引摘要组含 {{finding.represented_records.toLocaleString()}} 条日志</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div>
+                <div v-for="(finding, index) in job.result.agents.recognition.findings" :key="index" class="example"><strong><span v-if="finding.id">{{finding.id}} · </span>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · <template v-if="finding.business_observation">原文核对</template><template v-else>{{job.result.agents.recognition.mode === 'summary' ? '摘要批次' : '片段'}} {{finding.chunk}}</template> · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span><span v-if="finding.error_record_count > 0"> · 引用的报错记录 {{finding.error_record_count}} 条</span><span v-if="finding.occurrences > 1"> · 引用原始记录 {{finding.occurrences}} 条</span><span v-if="finding.represented_records > finding.occurrences"> · 所引摘要组含 {{finding.represented_records.toLocaleString()}} 条日志</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div>
               </details>
             </template>
             <details class="result-details">

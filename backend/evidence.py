@@ -5,6 +5,11 @@ START = re.compile(r'^\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}')
 LEVEL = re.compile(r'\]\s*(INFO|WARNING|WARN|ERROR|CRITICAL|FATAL)\b', re.I)
 ERROR_LEVELS = frozenset({'ERROR', 'CRITICAL', 'FATAL'})
 ERROR_HEADER = re.compile(r'([\w.]+\.py)\[line:(\d+)\]\s*ERROR:\s*(.+)')
+EXPORT_FAILURE = re.compile(r'^\d{4}[-/]\d{2}[-/]\d{2}[ T]\S+\s+[\w.]+\[line:\d+\]\s+'
+                            r'(?:WARN(?:ING)?|INFO|ERROR):[^\S\r\n]*导出[^\r\n:：]+失败[^\S\r\n]*[:：]'
+                            r'[^\S\r\n]*\S[^\r\n]*',
+                            re.M)
+MISSING_MODULE = re.compile(r"No module named ['\"]([\w.]+)['\"]", re.I)
 
 
 def number_lines(chunk, offset, first_line, previous_event=None):

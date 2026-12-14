@@ -6,6 +6,7 @@ import json
 import re
 import time
 from datetime import datetime, timezone
+from http.client import HTTPException as HTTPProtocolError
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 from uuid import uuid4
@@ -105,7 +106,7 @@ def deliver(settings, text):
         if exc.code >= 500:
             return unknown
         return 'failed', f'飞书拒绝请求（HTTP {exc.code}），请检查机器人配置'
-    except (URLError, OSError, ValueError):
+    except (URLError, OSError, HTTPProtocolError, ValueError):
         return unknown
     code = result.get('code') if isinstance(result, dict) else None
     if type(code) is not int:
@@ -125,7 +126,7 @@ def initialize(db):
 
 def reserve(db, job_id, target_group, should_redact):
     db.execute('BEGIN IMMEDIATE')
-    if not db.execute('SELECT 1 FROM analyses WHERE id=?', (job_id,)).fetchone():
+    if not db.execute('SELECT 1 FROM analyses WHERE id=? AND archived=0', (job_id,)).fetchone():
         return None
     if db.execute("SELECT 1 FROM feishu_deliveries WHERE analysis_id=? AND status='sending'", (job_id,)).fetchone():
         return None

@@ -29,9 +29,10 @@ from incremental import Snapshot, original_coordinates, snapshot, verify
 from inspection_schedule import (AnalysisMode, ScheduleSettings, configure_schedule, init_schedule,
                                  next_daily_run, read_schedule, schedule_view)
 from log_preview import source_identity
+from log_quality import BusinessObservations
 from model_agents import TOTAL_SECONDS, call_model, list_models, run_agents, validate_base_url
 from model_credentials import key_for_url, migrate_key, store_key
-from summary_agents import run_summary
+from summary_agents import redact_sample, run_summary
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = ROOT / "predict"
@@ -58,9 +59,12 @@ async def lifespan(_app):
         db.execute("""CREATE TABLE IF NOT EXISTS analyses (
             id TEXT PRIMARY KEY, filename TEXT NOT NULL, status TEXT NOT NULL,
             created_at TEXT NOT NULL, elapsed REAL, result TEXT, error TEXT,
-            trigger TEXT NOT NULL DEFAULT 'manual')""")
-        if 'trigger' not in {column['name'] for column in db.execute('PRAGMA table_info(analyses)')}:
+            trigger TEXT NOT NULL DEFAULT 'manual', archived INTEGER NOT NULL DEFAULT 0)""")
+        columns = {column['name'] for column in db.execute('PRAGMA table_info(analyses)')}
+        if 'trigger' not in columns:
             db.execute("ALTER TABLE analyses ADD COLUMN trigger TEXT NOT NULL DEFAULT 'manual'")
+        if 'archived' not in columns:
+            db.execute('ALTER TABLE analyses ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
         db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("""CREATE TABLE IF NOT EXISTS inspection_checkpoints (
             filename TEXT PRIMARY KEY, state TEXT NOT NULL, active_job TEXT)""")
@@ -105,7 +109,7 @@ def update(job_id, **fields):
         db.execute(f"UPDATE analyses SET {', '.join(f'{key} = ?' for key in fields)} WHERE id = ?", (*fields.values(), job_id))
 
 
-def scan_log(path, deadline=None):
+def scan_log(path, deadline=None, observations=None):
     """Stream records; only counts and short, locally displayed examples are retained."""
     counts = {"records": 0, "error": 0, "warning": 0, "traceback": 0}
     examples = []
@@ -141,6 +145,8 @@ def scan_log(path, deadline=None):
         for line_no, line in enumerate(source, 1):
             if deadline is not None and line_no % 4096 == 0 and time.monotonic() >= deadline:
                 raise RuntimeError('达到任务时间限制，规则扫描未完成')
+            if observations is not None:
+                observations.read(line_no, line)
             if LOG_START.match(line) and record:
                 flush()
                 record_line = line_no
@@ -189,7 +195,9 @@ def process(job_id, path, delete_after, config, inspection=None):
     try:
         update(job_id, status="running")
         identity = source_identity(path)
-        result = scan_log(path, deadline)
+        observations = BusinessObservations()
+        result = scan_log(path, deadline, observations)
+        config = {**config, 'business_findings': observations.findings(redact_sample if config['redact'] else str)}
         result['scan_elapsed'] = round(time.monotonic() - start, 2)
         result['note'] = '规则扫描仅作辅助；两个 Agent 的分析状态见下方。'
         update(job_id, result=result_json())
@@ -216,10 +224,12 @@ def process(job_id, path, delete_after, config, inspection=None):
         if source_identity(path) != identity:
             raise RuntimeError('分析期间源文件发生变化，无法确认分析和证据')
         findings = [item for segment in agents['recognition']['segments'] for item in segment['findings']]
+        findings.extend(item for item in agents['recognition']['findings'] if item.get('business_observation'))
         source_range = {**window.details(inspection.snapshot.retry), 'filename': inspection.source.name} if window else None
         result['evidence_backup'] = backup_evidence(path, DATA_DIR / 'evidence' / f'{job_id}.zip', findings, deadline, identity,
                                                    source_range=source_range)
         if inspection:
+            result['agent_stage'] = 'verifying'
             verify(inspection.source, window, deadline)
         if time.monotonic() >= deadline:
             raise RuntimeError('达到 10 分钟时间限制，分析任务未按时完成')
@@ -637,13 +647,15 @@ async def upload(file: UploadFile = File(...), mode: Annotated[AnalysisMode, For
 def serialize(row):
     result = dict(row)
     result["result"] = json.loads(result["result"]) if result["result"] else None
+    result['archived'] = bool(result['archived'])
     return result
 
 
 @app.get("/api/analyses")
 def history():
     with connect() as db:
-        return [serialize(row) for row in db.execute("SELECT * FROM analyses ORDER BY created_at DESC LIMIT 50")]
+        return [serialize(row) for row in db.execute(
+            "SELECT * FROM analyses WHERE archived=0 ORDER BY created_at DESC LIMIT 50")]
 
 
 @app.post("/api/analyses/delete")
@@ -652,16 +664,24 @@ def delete_analyses(request: DeleteAnalysesRequest):
     placeholders = ','.join('?' for _ in ids)
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
-        rows = db.execute(f'SELECT id, status FROM analyses WHERE id IN ({placeholders})', ids).fetchall()
+        rows = db.execute(f'SELECT status FROM analyses WHERE archived=0 AND id IN ({placeholders})', ids).fetchall()
         if len(rows) != len(ids):
-            raise HTTPException(404, '部分记录不存在，请刷新后重试')
+            raise HTTPException(404, '部分记录已移出历史或不存在，请刷新后重试')
         if any(row['status'] not in ('completed', 'partial', 'failed') for row in rows):
             raise HTTPException(409, '分析进行中，无法删除该记录')
         if db.execute(f"SELECT 1 FROM feishu_deliveries WHERE analysis_id IN ({placeholders}) AND status='sending'", ids).fetchone():
             raise HTTPException(409, '飞书发送进行中，完成后可删除分析记录')
-        db.execute(f'DELETE FROM alert_inputs WHERE analysis_id IN ({placeholders})', ids)
-        db.execute(f'DELETE FROM analyses WHERE id IN ({placeholders})', ids)
-    return {'deleted': len(ids)}
+        # A merged case can now point at a later analysis. Its older deliveries
+        # still carry the original link, including links in daily digests.
+        archived = db.execute(f'''UPDATE analyses SET archived=1 WHERE id IN ({placeholders}) AND (
+            id IN (SELECT analysis_id FROM alert_inputs)
+            OR id IN (SELECT analysis_id FROM alert_cases)
+            OR id IN (SELECT analysis_id FROM feishu_deliveries WHERE status IN ('sent', 'unknown'))
+            OR EXISTS (SELECT 1 FROM alert_deliveries
+                       WHERE status <> 'cancelled' AND instr(text, '?analysis=' || analyses.id || '&finding=') > 0)
+            )''', ids).rowcount
+        deleted = db.execute(f'DELETE FROM analyses WHERE archived=0 AND id IN ({placeholders})', ids).rowcount
+    return {'deleted': deleted, 'archived': archived}
 
 
 @app.get("/api/analyses/{job_id}")
@@ -745,6 +765,8 @@ def restore_feishu_profile(profile_id: str, request: feishu_profiles.Revision):
 
 def prepare_feishu_preview(job_id, request):
     row = get_analysis(job_id)
+    if row['archived']:
+        raise HTTPException(409, '该结果已归档，可从原链接查看')
     settings = feishu_settings_operation(feishu_profiles.eligible_profile, request.profile_id)
     try:
         return settings, feishu.preview(row, settings, request.redact)

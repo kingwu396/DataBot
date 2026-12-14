@@ -8,7 +8,7 @@ from urllib.error import HTTPError
 
 import model_agents as m
 from evidence import number_lines, resolve_finding, group_findings
-from analysis_output import validate_report
+from analysis_output import build_brief, validate_report
 
 
 class EvidenceOutputTests(unittest.TestCase):
@@ -51,6 +51,23 @@ class EvidenceOutputTests(unittest.TestCase):
     def test_analysis_rejects_unknown_ids(self):
         with self.assertRaises(RuntimeError):
             validate_report({'issues':[{'finding_id':'F99','possible_cause':'x','next_step':'y'}]},[{'id':'F1'}])
+
+    def test_brief_groups_missing_module_without_discarding_evidence_ids(self):
+        findings = []
+        for index, message in enumerate((
+            "导出养前定价约束详情失败: No module named 'config.config'",
+            "导出毛利约束详情失败: No module named 'config.config'",
+            '其他数据导出失败: 输入为空',
+        ), 1):
+            line = f'2026-12-13 15:00:00 planning.py[line:{index}] WARNING: {message}\n'
+            _, refs, _ = number_lines(line.encode(), 100 * index, index)
+            finding = resolve_finding({'summary': message, 'refs': list(refs), 'kind': '明确错误'}, refs, 1)
+            findings.append({**finding, 'id': f'F{index}'})
+        report = {'issues': [{'finding_id': f['id'], 'next_step': '核查配置'} for f in findings]}
+        brief = build_brief(report, findings, line_offset=100)
+        self.assertEqual([item['id'] for item in brief], ['F1', 'F3'])
+        self.assertEqual(brief[0]['related_ids'], ['F2'])
+        self.assertIn('第 101 行', brief[0]['next_step'])
 
     def test_config_failure_has_one_call_and_no_analysis(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -178,6 +178,11 @@ class IncrementalTests(unittest.TestCase):
         with patch.object(agents, 'call_model', side_effect=rotate):
             failed = self.run_inspection()
         self.assertEqual(failed['status'], 'failed')
+        self.assertEqual(failed['result']['failure_stage'], 'verifying')
+        self.assertEqual(failed['result']['evidence_backup']['status'], 'completed')
+        self.assertIn('原始日志发生变化', failed['error'])
+        with ZipFile(main.download_evidence(failed['id']).path) as archive:
+            self.assertEqual(archive.read('line-1.log'), line('old'))
         self.assertNotIn('checkpoint', self.checkpoint())
         retry = self.run_inspection()
         self.assertEqual(retry['status'], 'completed', retry['error'])

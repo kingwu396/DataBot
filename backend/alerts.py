@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 import feishu
 import feishu_profiles
+from evidence import EXPORT_FAILURE
 from inspection_schedule import TIME_ZONE, next_daily_run
 from log_preview import IDENTIFIER
 
@@ -145,7 +146,11 @@ def candidates(result, should_redact):
         evidence = item.get('evidence', '')
         expected_kind = '普通提示' if severity == '提示' else '明确错误'
         if (severity not in LEVELS or item['kind'] != expected_kind or not item.get('evidence_verified')
-                or item.get('review_status') == '待确认' or not re.fullmatch(r'F\d+', item['id'])):
+                or not re.fullmatch(r'F\d+', item['id'])):
+            continue
+        if item.get('review_status') == '待确认' and not (
+            item['kind'] == '明确错误' and (item.get('error_record_count') or EXPORT_FAILURE.search(evidence))
+        ):
             continue
         if severity == '提示' and not WARNING.search(evidence):
             continue
