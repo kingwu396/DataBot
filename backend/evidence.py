@@ -69,11 +69,14 @@ def resolve_finding(item, references, chunk_number):
             'chunk': chunk_number}
 
 
-def register_findings(segment, findings):
+def register_findings(segment, findings, task_scopes):
     """Assign IDs before review/grouping, independent of worker completion order."""
     segment['returned_findings'] = len(findings)
     for index, item in enumerate(findings, 1):
         item['source_id'] = f"S{segment['number']}-{index}"
+        task_key = item.pop('task_key', None)
+        if task_key is not None:
+            item['task_scope'] = task_scopes.setdefault(task_key, len(task_scopes) + 1)
     segment['findings'] = [item for item in findings if not item.get('exclusion_reason')]
     if len(segment['findings']) < len(findings):
         segment['excluded_findings'] = [item for item in findings if item.get('exclusion_reason')]
@@ -105,18 +108,18 @@ def merge_group(members, index):
     levels = {item['severity'] for item in members}
     best = min(members, key=priority)
     note = None
-    if len(levels) > 1:
-        if priority(best) == 0:
-            supported = next((item for item in members if priority(item) == 0 and severe_impact(item['evidence'])), None)
-            if supported:
-                best = supported
+    if priority(best) == 0:
+        supported = next((item for item in members if priority(item) == 0 and severe_impact(item['evidence'])), None)
+        if supported:
+            best = supported
+            if len(levels) > 1:
                 note = '原文明确记录了严重影响，采用严重等级。'
-            else:
-                ordinary = next((item for item in members if priority(item) == 1), None)
-                best = ordinary or {**best, 'severity': '一般'}
-                note = '原文不足以确认严重影响，保留明确故障，按一般处理。'
         else:
-            note = '保留已核实的较高等级，其他判断见分段记录。'
+            ordinary = next((item for item in members if priority(item) == 1), None)
+            best = ordinary or {**best, 'severity': '一般'}
+            note = '原文不足以确认严重影响，保留明确故障，按一般处理。'
+    elif len(levels) > 1:
+        note = '保留已核实的较高等级，其他判断见分段记录。'
 
     group = {**best, 'id': f'F{index}', 'source_findings': len(members),
              'source_ids': [item['source_id'] for item in members if 'source_id' in item]}
@@ -128,6 +131,13 @@ def merge_group(members, index):
         group[field] = sorted({value for item in members for value in item[field]})
     group['occurrences'] = len(group['event_ids'])
     group['error_record_count'] = len(group['error_event_ids'])
+    reviewed = {item.get('review_status') for item in members}
+    if reviewed != {None}:
+        records = {row['line']: row for item in members for row in item.get('review_records', [])}
+        group['review_records'] = [records[line] for line in sorted(records)]
+        group['review_lines'] = sorted({line for item in members for line in item.get('review_lines', [])})
+        if len(reviewed) > 1:
+            group.update(review_status='待确认', review_reason='合并的报错有不同复核结果，请查看各条原文。')
     if group.get('event_title') and not note:
         group['summary'] = group['event_title'][:200]
     represented = {key: count for item in members for key, count in item.get('represented_groups', {}).items()}
@@ -143,10 +153,11 @@ def group_findings(items, limit=None):
     by_event = {}
     for item in items:
         key = item.get('event_key')
-        group = by_error.get(key)
+        scope = item.get('task_scope')
+        group = by_error.get((key, scope))
         if group is None:
             for event in item['event_ids']:
-                other = by_event.get((event, item['summary']))
+                other = by_event.get((event, item['summary'], scope))
                 if other and (not key or not other[0].get('event_key') or other[0]['event_key'] == key):
                     group = other
                     break
@@ -155,9 +166,9 @@ def group_findings(items, limit=None):
             groups.append(group)
         group.append(item)
         if key:
-            by_error[key] = group
+            by_error[key, scope] = group
         for event in item['event_ids']:
-            by_event[event, item['summary']] = group
+            by_event[event, item['summary'], scope] = group
     return [merge_group(group, index) for index, group in enumerate(groups, 1)], 0
 
 

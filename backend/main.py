@@ -25,7 +25,7 @@ import feishu
 import feishu_profiles
 from evidence import ERROR_LEVELS, LEVEL
 from evidence_backup import backup_evidence
-from incremental import Snapshot, original_coordinates, snapshot, verify
+from incremental import Snapshot, check_time, original_coordinates, snapshot, verify
 from inspection_schedule import (AnalysisMode, ScheduleSettings, configure_schedule, init_schedule,
                                  next_daily_run, read_schedule, schedule_view)
 from log_preview import source_identity
@@ -188,7 +188,8 @@ def process(job_id, path, delete_after, config, inspection=None):
         if inspection:
             finish_inspection(job_id, inspection.source.name, status, elapsed, result_json(), error,
                               checkpoint=asdict(window.end) if status == 'completed' else None,
-                              notify=status == 'completed' and result['evidence_backup']['status'] == 'completed')
+                              notify=(status == 'completed' and result['evidence_backup']['status'] == 'completed'
+                                      and bool(result['agents']['recognition']['findings'])))
         else:
             update(job_id, status=status, elapsed=elapsed, result=result_json(), error=error)
 
@@ -217,21 +218,33 @@ def process(job_id, path, delete_after, config, inspection=None):
                 config['alert_hints'] = bool(alerts.settings(db)['enabled'])
         if config.get('mode') == 'summary':
             with TemporaryDirectory(dir=DATA_DIR, prefix='summary_') as directory:
-                agents = run_summary(path, config, report, start, Path(directory) / 'index', report_local)
+                agents = run_summary(path, config, report, start, Path(directory) / 'index', report_local, deadline=deadline)
         else:
-            agents = run_agents(path, config, report, start)
+            agents = run_agents(path, config, report, start, deadline=deadline)
         result['agents'] = agents
+        if not agents['recognition']['analysis_progress']['complete']:
+            raise RuntimeError('问题分析存在未确认的问题，未确认本次结果')
         report('backing_up', agents['recognition'])
         if source_identity(path) != identity:
             raise RuntimeError('分析期间源文件发生变化，无法确认分析和证据')
         findings = [item for segment in agents['recognition']['segments'] for item in segment['findings']]
+        findings.extend(item for segment in agents['recognition']['segments']
+                        for item in segment.get('excluded_findings', []) if item.get('review_records'))
         findings.extend(item for item in agents['recognition']['findings'] if item.get('business_observation'))
         source_range = {**window.details(inspection.snapshot.retry), 'filename': inspection.source.name} if window else None
-        result['evidence_backup'] = backup_evidence(path, DATA_DIR / 'evidence' / f'{job_id}.zip', findings, deadline, identity,
-                                                   source_range=source_range)
+        backup = backup_evidence(path, DATA_DIR / 'evidence' / f'{job_id}.zip', findings, deadline, identity,
+                                 source_range=source_range)
+        if any(item['lines'] for item in findings) and not (
+            backup.get('status') == 'completed' and backup.get('records', 0) > 0
+            and backup.get('verified_records') == backup['records']
+        ):
+            raise RuntimeError('异常证据未完成归档校验，本次结果未确认')
+        result['evidence_backup'] = backup
         if inspection:
+            verifying = time.monotonic()
             result['agent_stage'] = 'verifying'
             verify(inspection.source, window, deadline)
+            result['verification_elapsed'] = round(time.monotonic() - verifying, 2)
         if time.monotonic() >= deadline:
             raise RuntimeError('达到 10 分钟时间限制，分析任务未按时完成')
         result['agent_stage'] = 'completed' if agents['recognition']['complete'] else 'partial'
@@ -310,6 +323,7 @@ def inspect_file(job_id, path, config):
             result['inspection'] = window.details(selected.retry)
             if window.begin == window.end.offset:
                 verify(path, window, deadline)
+                check_time(deadline)
                 result['inspection']['no_new_data'] = True
                 result['counts'] = {'records': 0, 'error': 0, 'warning': 0, 'traceback': 0}
                 result['examples'] = []

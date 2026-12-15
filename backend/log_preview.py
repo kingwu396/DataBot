@@ -12,7 +12,7 @@ from itertools import chain
 from pathlib import Path
 
 from evidence import ERROR_LEVELS, LEVEL
-from log_quality import PricingContext, balance_fact, count_fact, task_key
+from log_quality import PricingContext, balance_fact, count_fact, task_key, task_position
 
 TIMESTAMP = re.compile(rb'^\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[,.]\d+)?')
 NUMERIC = re.compile(rb'(?<![A-Za-z0-9_])[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![A-Za-z0-9_])')
@@ -318,6 +318,15 @@ def source_identity(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
+def create_task_positions(db):
+    db.execute('CREATE TABLE task_positions (task TEXT, line INTEGER PRIMARY KEY, operation TEXT, state TEXT)')
+
+
+def index_task_positions(db):
+    db.execute('CREATE INDEX task_positions_key ON task_positions(task, line)')
+    db.execute("CREATE INDEX task_transitions ON task_positions(task, operation, line) WHERE state != ''")
+
+
 def build_preview(path, output_dir, *, window_minutes=10, batch_bytes=48_000, transform=None, deadline=None,
                   retain_details=False, related_lines=None):
     if window_minutes < 1 or window_minutes > 60 or 60 % window_minutes or batch_bytes < 1:
@@ -335,7 +344,7 @@ def build_preview(path, output_dir, *, window_minutes=10, batch_bytes=48_000, tr
     with sqlite3.connect(output_dir / 'original_positions.sqlite3') as db, path.open('rb') as source:
         db.execute('CREATE TABLE positions (line INTEGER PRIMARY KEY, group_id INTEGER, start_byte INTEGER, end_byte INTEGER)')
         if retain_details:
-            db.execute('CREATE TABLE task_positions (task TEXT, line INTEGER PRIMARY KEY)')
+            create_task_positions(db)
         for line, begin, end, stamp, raw in records(source):
             identifiers = [] if retain_details else None
             key, sample, values = prepare_record(stamp, raw, window_minutes, identifiers)
@@ -369,7 +378,7 @@ def build_preview(path, output_dir, *, window_minutes=10, batch_bytes=48_000, tr
                 if balance:
                     group.observe_balance(line, balance)
                 if task_id:
-                    tasks.append((task_id, line))
+                    tasks.append(task_position(task_id, line, sample))
             levels_by_window.setdefault(group.window, Counter())[group.level] += 1
             positions.append((line, group.identifier, begin, end))
             if len(positions) == 4096:
@@ -378,14 +387,14 @@ def build_preview(path, output_dir, *, window_minutes=10, batch_bytes=48_000, tr
                 db.executemany('INSERT INTO positions VALUES (?, ?, ?, ?)', positions)
                 positions.clear()
                 if tasks:
-                    db.executemany('INSERT INTO task_positions VALUES (?, ?)', tasks)
+                    db.executemany('INSERT INTO task_positions VALUES (?, ?, ?, ?)', tasks)
                     tasks.clear()
             scanned_bytes = end
             record_count += 1
         db.executemany('INSERT INTO positions VALUES (?, ?, ?, ?)', positions)
         if retain_details:
-            db.executemany('INSERT INTO task_positions VALUES (?, ?)', tasks)
-            db.execute('CREATE INDEX task_positions_key ON task_positions(task, line)')
+            db.executemany('INSERT INTO task_positions VALUES (?, ?, ?, ?)', tasks)
+            index_task_positions(db)
     if source_identity(path) != before or scanned_bytes != before[2]:
         raise RuntimeError('扫描期间源文件发生变化，结果不可用于验收')
     for group in groups.values():

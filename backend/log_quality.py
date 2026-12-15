@@ -4,7 +4,7 @@ import re
 from decimal import Decimal
 from hashlib import sha256
 
-from evidence import resolve_finding
+from evidence import ERROR_HEADER, resolve_finding
 
 COUNT_PATTERNS = (
     ('result_rows', re.compile(r'计算完成[，,]\s*共([0-9]{1,9})\s*条结果')),
@@ -16,7 +16,10 @@ BALANCE = re.compile(
     r'([0-9]{1,9})\s*(条|个对象)(?:\s*[，,]\s*(?:业务|正常)?(?:跳过|过滤)\s*([0-9]{1,9})\s*(条|个对象))?'
     r'(?=\s*(?:$|[。；;，,]))'
 )
-TASK_ID = re.compile(r'(?:批次\s+|任务\s*ID\s*[:=]\s*)([A-Za-z0-9][A-Za-z0-9_./+=-]{0,100})', re.I)
+TASK_ID = re.compile(
+    r'(?:批次(?:\s*ID)?(?:\s*[:=：]\s*|\s+)|任务\s*ID\s*[:=：]\s*)'
+    r'([A-Za-z0-9][A-Za-z0-9_./+=-]{0,100})(?![A-Za-z0-9_./+=-])', re.I
+)
 SOURCE_TIME = re.compile(r'^\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[,.]\d+)?')
 INFO_BODY = re.compile(r'^.*?\]\s*INFO\s*:\s*(.+)$', re.I)
 LOSS_CLAIM = re.compile(r'(?:数据|记录|结果)?(?:已|发生|疑似|可能)?(?:丢失|缺失|少写|漏写|漏掉|丢了)'
@@ -57,13 +60,17 @@ def balance_fact(sample):
     return None
 
 
-def ground_recognition(finding, item, references):
+def ground_recognition(finding, item, references, task_keys):
     """Attach only attributes observable in the cited, already transformed text."""
     texts = [references[key]['text'].strip() for key in finding['refs']]
     stamp = SOURCE_TIME.match(texts[0])
     tasks = {m[1] for text in texts for m in TASK_ID.finditer(text)}
     finding['source_time'] = stamp[0] if stamp else None
     finding['source_task'] = next(iter(tasks)) if len(tasks) == 1 else None
+    # Every cited record must agree. Task keys come from the source before masking.
+    scopes = set(task_keys)
+    if len(scopes) == 1 and None not in scopes:
+        finding['task_key'] = scopes.pop()
     finding.setdefault('needs_review', item.get('needs_review') is True)
 
     # A bare INFO count comparison alone never proves a failure. Do not apply
@@ -96,8 +103,79 @@ def ground_recognition(finding, item, references):
 def task_key(sample):
     if '批次' not in sample and '任务' not in sample:
         return None
-    match = TASK_ID.search(sample)
-    return sha256(match[1].encode()).hexdigest() if match else None
+    identifiers = {('batch' if match[0].startswith('批次') else 'task', match[1])
+                   for match in TASK_ID.finditer(sample.partition('\n')[0])}
+    if len(identifiers) != 1:
+        return None
+    kind, identifier = identifiers.pop()
+    return sha256(f'{kind}:{identifier}'.encode()).hexdigest()
+
+
+TASK_HEADER = re.compile(r'([\w./-]+)\[line:\d+\]\s*(\w+)\s*:\s*(.*)', re.I)
+TASK_OPERATIONS = re.compile(r'养前定价|同步|校验|训练|预测|导出|上传|写入|写出|计算|处理')
+TENTATIVE_STATUS = re.compile(r'如果|假设|是否|可能|预计|待确认|计划|并未|未能|没有|尚未|并非|模拟|未发生|避免|未最终失败')
+RUN_START = re.compile(r'^(?:本批|本轮|任务)?\s*(?:重新开始|再次开始|开始|启动)|(?:同步|训练|预测|导出|上传)开始')
+RETRYING = re.compile(r'(?:准备|正在|等待|计划|开始|将要)\s*(?:.{0,8})重试|重试中|重试已开始|'
+                      r'未完成|仅完成|部分完成|又失败|再次失败')
+FINAL_FAILURE = re.compile(r'最终失败|重试(?:次数|机会)?(?:已)?(?:用尽|耗尽)|'
+                           r'所有重试(?:均)?失败|失败[，, ]*(?:并|后)?(?:已)?(?:终止|放弃|不再重试)|以失败结束')
+RETRY_SUCCESS = re.compile(
+    r'^(?:任务|本批|本轮)?\s*(?:第\s*\d+\s*次\s*)?(?:重试成功|重试后(?:已)?完成)(?=$|[\s，,。:：])'
+)
+DONE = re.compile(r'^(?:任务|本批|本轮|数据)?\s*(?:已完成(?:同步|校验|训练|预测|导出|上传|计算|处理)?|'
+                  r'(?:同步|校验|训练|预测|导出|上传|计算|处理)(?:已完成|成功|正常结束)|'
+                  r'正常结束|执行成功)(?=$|[\s，,。:：])')
+TASK_FAILURE = re.compile(r'失败|出错|异常中止|异常终止|\bfailed\b', re.I)
+WRITE_COUNT = re.compile(r'^(?:已)?写[出入]\s*\d+\s*(?:条|行|个)')
+
+
+def task_fault_key(sample):
+    """Select a logged task error for model follow-up, with exact-repeat deduplication."""
+    header = sample.partition('\n')[0]
+    match = ERROR_HEADER.search(header)
+    if match and TASK_ID.search(match[3]) and TASK_FAILURE.search(match[3]) and not FINAL_FAILURE.search(match[3]):
+        return match.groups()
+
+
+def task_position(task, line, sample):
+    """Index explicit state transitions separately from ordinary statements."""
+    header = TASK_HEADER.search(sample.partition('\n')[0])
+    if not header:
+        return task, line, None, ''
+    emitter, level, message = header.groups()
+    message = TASK_ID.sub('', message).strip(' ，,：:')
+    retry = RETRY_SUCCESS.match(message)
+    operation_text = message
+    if retry and WRITE_COUNT.match(message[retry.end():].lstrip(' ，,。:：')):
+        operation_text = message[:retry.end()]
+    phases = set(TASK_OPERATIONS.findall(operation_text))
+    # Output counts can accompany a status without making writes a separate stage.
+    if len(phases) > 1:
+        phases -= {'写入', '写出'}
+    if len(phases) > 1:
+        return task, line, None, ''
+    operation = emitter + ':' + ('养前定价' if task.startswith('pricing:') else next(iter(phases), ''))
+    if FINAL_FAILURE.search(message) and not TENTATIVE_STATUS.search(message):
+        state = 'final_failure'
+    elif level.upper() in ('ERROR', 'CRITICAL', 'FATAL'):
+        state = 'failed'
+    elif RETRYING.search(message):
+        state = 'in_progress'
+    elif TENTATIVE_STATUS.search(message):
+        state = ''
+    elif '失败' in message:
+        state = 'failed'
+    elif retry:
+        state = 'retry_success'
+    elif RUN_START.search(message):
+        state = 'start'
+    elif completed := DONE.match(message):
+        state = 'in_progress' if message[completed.end():].lstrip()[:1].isdigit() else 'complete'
+    elif PRICING_END.fullmatch(message):
+        state = 'complete'
+    else:
+        state = ''
+    return task, line, operation, state
 
 
 class PricingContext:

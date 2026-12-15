@@ -297,9 +297,9 @@ class SummaryJobTests(unittest.TestCase):
                  for body, refs, _ in batches for row in map(json.loads, body.splitlines()) if 'task_finish_ref' in row}
         self.assertEqual(pairs, {(1, 4), (5, 6)})
         with sqlite3.connect(directory / 'original_positions.sqlite3') as db, self.source.open('rb') as source:
-            records, completed = summary_review.review_records(db, source, [1, 3], str)
-        self.assertEqual(completed, {4})
-        self.assertNotIn(6, records)
+            context = summary_review.review_records(db, source, [1, 3], str)
+        self.assertEqual(context.terminal_line, 4)
+        self.assertNotIn(6, context.records)
 
     def test_recognition_deadline_releases_job_before_stalled_model(self):
         release = threading.Event()
@@ -313,7 +313,7 @@ class SummaryJobTests(unittest.TestCase):
         started = time.monotonic()
         try:
             with patch.object(agents, 'call_model', side_effect=model), \
-                    patch.multiple(agents, TOTAL_SECONDS=0.35, BACKUP_RESERVE=0.05, ANALYSIS_RESERVE=0.05), \
+                    patch.multiple(agents, BACKUP_RESERVE=0.05, ANALYSIS_RESERVE=0.05), \
                     patch.object(main, 'TOTAL_SECONDS', 0.35):
                 main.process(self.job, self.source, False, self.config)
             self.assertTrue(called.is_set())

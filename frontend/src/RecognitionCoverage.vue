@@ -22,8 +22,10 @@ defineProps({
     分组只决定检查顺序，实际异常见模型判断。
   </p>
   <p v-if="recognition.review?.requested" class="hint">
-    原文复核 {{recognition.review.checked}} / {{recognition.review.requested}} 项，
-    {{recognition.review.excluded}} 项已排除，{{recognition.review.pending}} 项待确认。
+    原文复核 {{recognition.review.checked}} / {{recognition.review.requested}} 项 ·
+    {{recognition.review.excluded}} 项已排除 · {{recognition.review.pending}} 项待确认
+    <span v-if="recognition.review.recovered"> · {{recognition.review.recovered}} 项报错后完成</span>
+    <span v-if="recognition.review.final_failed"> · {{recognition.review.final_failed}} 项确认最终失败</span>
   </p>
   <p v-if="recognition.analysis_progress" class="hint">
     <span v-if="recognition.cited_records != null">首次识别共引用 {{recognition.cited_records.toLocaleString()}} 条不同原文。</span>
@@ -33,12 +35,23 @@ defineProps({
       剩余 {{recognition.analysis_progress.total - recognition.analysis_progress.analyzed}} 个。
     </span>
   </p>
+  <p v-if="recognition.analysis_progress?.unconfirmed_batches" class="hint">
+    还有 {{recognition.analysis_progress.unconfirmed_batches}} 批未返回完整的问题分析。
+  </p>
+  <details v-if="recognition.analysis_progress?.failures?.length" class="result-details">
+    <summary>查看问题分析失败的批次</summary>
+    <p v-for="item in recognition.analysis_progress.failures" :key="item.first_id" class="hint">
+      {{item.first_id}}<span v-if="item.first_id !== item.last_id"> 至 {{item.last_id}}</span> · {{item.error}}
+    </p>
+  </details>
   <details v-if="recognition.analysis_progress?.completed_issues?.length" class="result-details">
     <summary>查看中断前已分析的问题</summary>
     <div v-for="item in recognition.analysis_progress.completed_issues" :key="item.finding_id" class="example">
       <strong>{{item.finding_id}} · 待确认原因</strong>
+      <p v-if="item.stage && item.stage !== '待确认'" class="hint">疑似环节 · {{item.stage}}</p>
       <p>{{item.possible_cause}}</p>
-      <p>建议先做这一步：{{item.next_step}}</p>
+      <p>{{item.next_step}}</p>
+      <p v-if="item.check_result">{{item.check_result}}</p>
     </div>
   </details>
   <details v-if="recognition.checked_counts?.length" class="result-details">

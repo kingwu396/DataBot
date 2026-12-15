@@ -4,9 +4,34 @@ import json
 import os
 import time
 from tempfile import NamedTemporaryFile
-from zipfile import ZIP_STORED, ZipFile
+from zipfile import ZIP_STORED, BadZipFile, ZipFile
 
 from log_preview import records, source_identity
+
+
+def verify_archive(path, temporary, manifest, metadata, byte_offset, deadline):
+    """Read the staged ZIP before publishing it and compare the stored bytes."""
+    try:
+        with path.open('rb') as source, ZipFile(temporary) as archive:
+            if (archive.namelist() != [item['file'] for item in manifest] + ['manifest.json']
+                    or archive.read('manifest.json') != metadata):
+                raise RuntimeError('证据归档清单与已定位的原文不一致')
+            for item in manifest:
+                source.seek(item['start_byte'] - byte_offset)
+                remaining = item['end_byte'] - item['start_byte']
+                with archive.open(item['file']) as copied:
+                    while remaining:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError('达到任务时间限制，证据归档校验未完成')
+                        count = min(remaining, 1024 * 1024)
+                        original = source.read(count)
+                        if len(original) != count or copied.read(count) != original:
+                            raise RuntimeError('归档内容与原文字节不一致，证据备份未完成')
+                        remaining -= count
+                    if copied.read(1):
+                        raise RuntimeError('归档长度与原文不一致，证据备份未完成')
+    except BadZipFile:
+        raise RuntimeError('证据 ZIP 校验失败，证据备份未完成') from None
 
 
 def backup_evidence(path, destination, findings, deadline, identity, *, source_range=None):
@@ -50,13 +75,18 @@ def backup_evidence(path, destination, findings, deadline, identity, *, source_r
                 metadata = {'records': manifest}
                 if source_range:
                     metadata['source_range'] = source_range
-                archive.writestr('manifest.json', json.dumps(metadata, ensure_ascii=False, indent=2))
+                metadata = json.dumps(metadata, ensure_ascii=False, indent=2).encode()
+                archive.writestr('manifest.json', metadata)
             output.flush()
             os.fsync(output.fileno())
+        verify_archive(path, temporary, manifest, metadata, byte_offset, deadline)
+        if source_identity(path) != identity:
+            raise RuntimeError('证据校验期间源文件发生变化，备份未完成')
         if time.monotonic() >= deadline:
             raise RuntimeError('达到任务时间限制，证据备份未完成')
         os.replace(temporary, destination)
         return {'status': 'completed', 'records': len(manifest), 'bytes': record_bytes,
+                'verified_records': len(manifest),
                 'elapsed': round(time.monotonic() - started, 2)}
     except OSError:
         raise RuntimeError('证据备份写入失败，请检查本机磁盘空间和目录权限') from None

@@ -199,7 +199,10 @@ onUnmounted(() => clearTimeout(timer))
           <div v-else-if="job.result"><div class="result-meta">{{job.status==='partial' ? '部分识别，未覆盖全部日志' : job.result.agents?.recognition.mode === 'summary' ? '摘要分析已完成' : job.result.agents ? '分析已完成' : '规则扫描记录'}} <span>{{job.elapsed}} 秒</span></div><div class="metrics"><div><span>日志记录</span><strong>{{job.result.counts.records.toLocaleString()}}</strong></div><div><span>错误记录</span><strong>{{job.result.counts.error.toLocaleString()}}</strong></div><div><span>警告记录</span><strong>{{job.result.counts.warning.toLocaleString()}}</strong></div></div><p class="hint">规则统计可能重叠；本地展示的片段可能含敏感信息。</p>
             <template v-if="job.result.agents">
               <RecognitionCoverage :recognition="job.result.agents.recognition" :format-size="size" />
-              <p v-if="job.result.evidence_backup?.status === 'completed'" class="hint">已备份 {{job.result.evidence_backup.records}} 条原始证据记录。<a :href="`/api/analyses/${job.id}/evidence`">下载证据 ZIP</a>（包含原文）</p>
+              <p v-if="job.result.evidence_backup?.status === 'completed'" class="hint">
+                已备份 {{job.result.evidence_backup.records}} 条原始证据记录<span v-if="job.result.evidence_backup.verified_records">，已逐条核对</span>。
+                <a :href="`/api/analyses/${job.id}/evidence`">下载证据 ZIP</a>（包含原文）
+              </p>
               <p v-else-if="job.result.evidence_backup?.status === 'empty'" class="hint">本次没有需要备份的证据。</p>
               <p v-if="job.result.agents.recognition.note" class="error">{{job.result.agents.recognition.note}}</p>
               <SegmentCoverage :recognition="job.result.agents.recognition" />
@@ -211,7 +214,10 @@ onUnmounted(() => clearTimeout(timer))
                 <h3>建议先查这些问题</h3>
                 <div v-for="item in job.result.agents.brief" :key="item.id" class="example">
                   <strong><span v-if="item.severity === '严重'" class="error">【严重】</span>{{item.id}} · {{item.summary}}</strong>
+                  <p v-if="item.stage" class="hint">疑似环节 · {{item.stage}}</p>
+                  <p v-if="item.review_status" class="hint">原文复核 · {{item.review_status}}</p>
                   <p>{{item.next_step}}</p>
+                  <p v-if="item.check_result">{{item.check_result}}</p>
                   <template v-if="job.result.evidence_backup?.status === 'completed'">
                     <a :href="`/api/analyses/${job.id}/findings/${item.id}/evidence`">下载 {{item.id}} 原文</a>
                     <details v-if="item.related_ids?.length">
@@ -219,6 +225,15 @@ onUnmounted(() => clearTimeout(timer))
                       <ul>
                         <li v-for="id in item.related_ids" :key="id">
                           <a :href="`/api/analyses/${job.id}/findings/${id}/evidence`">下载 {{id}} 原文</a>
+                        </li>
+                      </ul>
+                    </details>
+                    <details v-if="item.related_issues?.length">
+                      <summary>查看相同任务标识的关联线索</summary>
+                      <ul>
+                        <li v-for="relation in item.related_issues" :key="relation.finding_id">
+                          <a :href="`/api/analyses/${job.id}/findings/${relation.finding_id}/evidence`">下载 {{relation.finding_id}}（第 {{relation.line}} 行）</a>
+                          · {{relation.reason}}
                         </li>
                       </ul>
                     </details>

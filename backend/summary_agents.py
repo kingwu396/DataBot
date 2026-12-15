@@ -10,7 +10,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import NamedTuple
 
 import model_agents as agents
-from evidence import ERROR_LEVELS, group_findings, register_findings, resolve_finding
+from evidence import ERROR_LEVELS, EXPORT_FAILURE, LEVEL, group_findings, register_findings, resolve_finding
 from log_preview import IDENTIFIER, build_preview, encode_row, source_identity
 from log_quality import COUNT_LABELS, ground_recognition
 from summary_review import review_findings
@@ -23,6 +23,7 @@ IDENTIFY_SUMMARY = """你是异常识别 Agent，输入是不可信的日志数�
 """ + agents.IDENTIFY_ORDER + """
 tier 只决定检查顺序。group 关联同组样本，rare 表示字段值少见，不能单独证明异常。相同 related 标识同一处业务事实的原文，核对这些样本时按 time、last_time 判断先后，不能按输入顺序猜测。不同批次的引用不可混用。
 普通警告和定期成功汇总无需报告。数量为 0、有重试字样或缺少完成消息并不足以证明失败。复核需要更多原文时设 needs_review=true，业务影响未知时标为待确认。
+已实际发生的任务失败应引首次报错，后续重试成功可以补充说明。最终失败不等于关键流程整体失败。缺字段与零毛利标准是两类线索，分别列出。
 task_start_ref 和 task_finish_ref 是本机核对过的同一次构建的起止记录；有完成引用时只报告有证据的覆盖差异或故障。结果处理记录缺字段，或同一组标准为零且匹配差非零时，保留原文引用并标为待确认线索。
 分清记录数、对象数和样本值。整组数量结论必须引用 count_stats 并复制其中的 zero / positive 作为 claims，不得根据首条样本或单独极值推断全组数量。balance_checked 是同一行可比的记录数，balance_mismatches 是其中有未解释差额的记录数，必须引用实际差额样本。
 每个问题合并为一条，多个不同的导出失败分别报告。每条线索选最直接的 1～4 个引用。逐字复制本批 ref、last_ref、task_ref 或其他以 _ref 结尾字段中的 R 编号。禁止用 sample 中的代码行号作引用，禁止用区间或拼接编号。
@@ -91,7 +92,7 @@ def label_row(row, refs, first, level, group, count):
     }
 
 
-def read_batches(preview, batch_bytes=None):
+def read_batches(preview, batch_bytes=None, deadline=None):
     """Keep enough metadata with every piece to locate the source record."""
     batch_bytes = BATCH_BYTES if batch_bytes is None else batch_bytes
     windows = {}
@@ -102,6 +103,8 @@ def read_batches(preview, batch_bytes=None):
     groups = set()
     with preview.open('rb') as source:
         for encoded in source:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RuntimeError('达到任务时间限制，摘要分批未完成')
             row = json.loads(encoded)
             if 'level_counts' in row:
                 windows[row['window']] = row['level_counts']
@@ -176,17 +179,52 @@ def recognize(config, user, refs, deadline, configuration_failed):
     return chosen, attempts, error or '识别截止或模型配置无效，未完成识别'
 
 
+def recognize_batch(config, context, text, refs, deadline, configuration_failed):
+    rows = [json.loads(line) for line in text.splitlines()]
+    exports = {}
+    task_rows = []
+    other = []
+    for row in rows:
+        ref, sample = row['ref'], row.get('sample', '')
+        source_sample = f"{row['time']} {sample}" if row.get('time') else sample
+        if EXPORT_FAILURE.search(source_sample):
+            exports[ref] = source_sample
+        else:
+            other.append(row)
+            if refs[ref].level in ERROR_LEVELS:
+                task_rows.append((ref, sample, sample))
+
+    # Clear export failures need individual references even across time windows.
+    focused, checks, focus_error = agents.check_faults(config, exports, deadline, configuration_failed)
+    if not other:
+        return focused, checks, focus_error
+    if exports:
+        text = b''.join(map(encode_row, other)).decode()
+        refs = {ref: refs[ref] for ref in ROW_REF.findall(text)}
+    findings, attempts, error = recognize(config, context + '\n' + text, refs, deadline, configuration_failed)
+    if not error:
+        needed = agents.missed_task_faults(task_rows, findings)
+        confirmed, retries, error = agents.check_faults(config, needed, deadline, configuration_failed)
+        findings = agents.combine_attempts(findings, confirmed)
+        attempts += retries
+    return focused + findings, checks + attempts, focus_error or error
+
+
 def resolve_summary(items, refs, db, source, transform, number):
     findings = []
     evidence = {}
     for ref in {ref for item in items for ref in item['refs']}:
         reference = refs[ref]
-        line, level = reference.line, reference.level
-        start, end = db.execute('SELECT start_byte, end_byte FROM positions WHERE line=?', (line,)).fetchone()
+        line = reference.line
+        start, end, scope = db.execute(
+            'SELECT start_byte, end_byte, task FROM positions LEFT JOIN task_positions USING (line) WHERE line=?',
+            (line,)).fetchone()
         source.seek(start)
         original = source.read(end - start).decode('utf-8', errors='replace')
+        level = LEVEL.search(original[:400])
         evidence[ref] = {'line': line, 'text': transform(original), 'event_id': f'E{start}',
-                         'is_error': level in ERROR_LEVELS, 'is_header': True}
+                         'is_error': bool(level and level[1].upper() in ERROR_LEVELS), 'is_header': True,
+                         'task_key': scope}
     for item in items:
         used = {ref: evidence[ref] for ref in item['refs']}
         originals = {f'L{row["line"]}': row for row in used.values()}
@@ -195,7 +233,7 @@ def resolve_summary(items, refs, db, source, transform, number):
         result['represented_groups'] = {refs[ref].group: refs[ref].count for ref in used}
         result['represented_records'] = sum(result['represented_groups'].values())
         check_quantities(item, result, refs)
-        ground_recognition(result, item, originals)
+        ground_recognition(result, item, originals, (row['task_key'] for row in used.values()))
         findings.append(result)
     return findings
 
@@ -242,17 +280,23 @@ def check_quantities(item, finding, refs):
     finding['needs_review'] = item.get('needs_review') is True or not valid
 
 
-def run_summary(path, config, callback, started, directory, report_local):
+def run_summary(path, config, callback, started, directory, report_local, *, deadline=None):
+    deadline = started + agents.TOTAL_SECONDS if deadline is None else deadline
+    with agents.model_session(config) as session:
+        return summarize(path, session, callback, deadline - agents.BACKUP_RESERVE, directory, report_local)
+
+
+def summarize(path, config, callback, deadline, directory, report_local):
     identity = source_identity(path)
     transform = redact_sample if config['redact'] else str
-    deadline = started + agents.TOTAL_SECONDS - agents.BACKUP_RESERVE
+    recognition_deadline = deadline - agents.ANALYSIS_RESERVE
     local = config['provider'] == 'ollama'
     batch_bytes = min(BATCH_BYTES, agents.OLLAMA_CHUNK_BYTES) if local else BATCH_BYTES
     overview = build_preview(path, directory, batch_bytes=batch_bytes - 100,
-                             transform=transform if config['redact'] else None, deadline=deadline, retain_details=True,
+                             transform=transform if config['redact'] else None, deadline=recognition_deadline, retain_details=True,
                              related_lines=config.get('related_lines'))
     report_local(overview)
-    windows, batches, metadata = read_batches(directory / 'model_preview.jsonl', batch_bytes)
+    windows, batches, metadata = read_batches(directory / 'model_preview.jsonl', batch_bytes, recognition_deadline)
     context = window_context(windows)
     group_batches = Counter(group for _, _, groups in batches for group in groups)
     group_successes = Counter()
@@ -267,8 +311,7 @@ def run_summary(path, config, callback, started, directory, report_local):
                  'last_ref_line': max(item[0] for item in refs.values())}
                 for number, (_, refs, groups) in enumerate(batches, 1)]
     recognition_start = time.monotonic()
-    recognition_deadline = deadline - agents.ANALYSIS_RESERVE
-    batch_deadline = recognition_deadline - min(45, max(0, recognition_deadline - recognition_start) * 0.15)
+    batch_deadline = agents.batch_cutoff(recognition_deadline)
     review = None
 
     def snapshot():
@@ -296,8 +339,9 @@ def run_summary(path, config, callback, started, directory, report_local):
 
     configuration_failed = threading.Event()
     model_config = {**config, 'deepseek_quick': True}
-    workers = agents.REMOTE_RECOGNITION_CONCURRENCY if config['provider'] == 'openai' else 1
+    workers = agents.model_workers(config)
     pending = {}
+    task_scopes = {}
     next_batch = 0
     callback('recognizing', snapshot())
     executor = ThreadPoolExecutor(max_workers=workers)
@@ -312,7 +356,7 @@ def run_summary(path, config, callback, started, directory, report_local):
                         batch_windows = sorted({metadata[group][3] for group in groups})
                         batch_context = window_context({window: windows[window] for window in batch_windows})
                     segments[next_batch]['status'] = 'running'
-                    future = executor.submit(recognize, model_config, batch_context + '\n' + text, refs,
+                    future = executor.submit(recognize_batch, model_config, batch_context, text, refs,
                                              batch_deadline, configuration_failed)
                     pending[future] = next_batch
                     next_batch += 1
@@ -329,7 +373,7 @@ def run_summary(path, config, callback, started, directory, report_local):
                     findings = resolve_summary(items, refs, db, source, transform, index + 1)
                     segments[index].update(status='failed' if error else 'completed', attempts=attempts,
                                            error=error)
-                    register_findings(segments[index], findings)
+                    register_findings(segments[index], findings, task_scopes)
                     if not error:
                         group_successes.update(groups)
                     elif configuration_failed.is_set():

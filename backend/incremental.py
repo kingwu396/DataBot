@@ -183,7 +183,7 @@ def original_coordinates(value, window):
         return value
     lines = {'line', 'start_line', 'first_ref_line', 'last_ref_line',
              'source_line', 'zero_line', 'positive_line', 'record_line'}
-    line_lists = {'lines', 'review_lines', 'cited_lines'}
+    line_lists = {'lines', 'review_lines', 'cited_lines', 'basis_lines'}
     offsets = {'start_byte', 'end_byte', 'unprocessed_from'}
     translated = {}
     for key, item in value.items():

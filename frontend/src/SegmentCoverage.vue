@@ -1,4 +1,5 @@
 <script setup>
+import SourceReview from './SourceReview.vue'
 defineProps({ recognition: { type: Object, required: true } })
 const labels = {completed: '识别成功', failed: '识别失败', running: '识别中', interrupted: '已中断', pending: '等待识别', unprocessed: '未提交'}
 </script>
@@ -12,9 +13,10 @@ const labels = {completed: '识别成功', failed: '识别失败', running: '识
       <strong>{{recognition.mode === 'summary' ? '摘要批次' : '片段'}} {{segment.number}} · {{labels[segment.status] || segment.status}}</strong>
       <p class="hint"><span v-if="recognition.mode === 'summary'">{{segment.group_count}} 组摘要<span v-if="segment.first_ref_line != null"> · 引用范围第 {{segment.first_ref_line}}～{{segment.last_ref_line}} 行</span></span><span v-else>字节 {{segment.start_byte}}～{{segment.end_byte}} · 从第 {{segment.start_line}} 行开始</span> · 调用 {{segment.attempts}} 次<span v-if="segment.error"> · {{segment.error}}</span></p>
       <p v-if="segment.status === 'completed' && !segment.findings.length && !segment.excluded_findings?.length" class="hint">此片段未识别到异常。</p>
-      <p v-for="item in segment.excluded_findings" :key="item.source_id" class="hint">
-        {{item.source_id}} · 第 {{item.line}} 行「{{item.summary}}」已排除。{{item.exclusion_reason}}（第 {{item.review_lines.join('、')}} 行）。
-      </p>
+      <div v-for="item in segment.excluded_findings" :key="item.source_id">
+        <p class="hint">{{item.source_id}} · 第 {{item.line}} 行「{{item.summary}}」已排除。{{item.exclusion_reason}}（第 {{item.review_lines.join('、')}} 行）。</p>
+        <SourceReview :finding="item" />
+      </div>
       <div v-for="(finding, index) in segment.findings" :key="index">
         <strong>{{finding.summary}}</strong>
         <p class="hint">
@@ -30,6 +32,7 @@ const labels = {completed: '识别成功', failed: '识别失败', running: '识
         </p>
         <pre>{{finding.evidence}}</pre>
         <small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small>
+        <SourceReview :finding="finding" />
       </div>
       <p v-if="segment.omitted_findings" class="hint">此片段还有 {{segment.omitted_findings}} 条线索未保存。</p>
     </div>
