@@ -67,7 +67,10 @@ def settings(db):
 
 
 def destination_key(profile):
-    binding = [profile[key] for key in ('id', 'webhook', 'project', 'group')]
+    if profile.get('kind') == 'app':
+        binding = [profile['id'], 'app', profile['app_id'], profile['chat_id'], profile['project'], profile['group']]
+    else:
+        binding = [profile[key] for key in ('id', 'webhook', 'project', 'group')]
     return hashlib.sha256(json.dumps(binding, ensure_ascii=False).encode()).hexdigest()
 
 

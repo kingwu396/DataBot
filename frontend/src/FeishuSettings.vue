@@ -10,7 +10,8 @@ const dirty = computed(() => {
   if (!editor.value) return false
   const { profile, draft } = editor.value
   return !profile || draft.name !== profile.name || draft.project !== profile.project || draft.group !== profile.group ||
-    !!draft.webhook || !!draft.signing_secret || draft.clear_signing_secret
+    !!draft.webhook || !!draft.signing_secret || draft.clear_signing_secret ||
+    draft.app_id !== (profile.app_id || '') || draft.chat_id !== (profile.chat_id || '') || !!draft.app_secret
 })
 
 async function load() {
@@ -21,7 +22,8 @@ async function load() {
 function begin(profile = null) {
   error.value = ''; message.value = ''; confirmingEdit.value = false
   const draft = {name:profile?.name || '', project:profile?.project || 'DataBot', group:profile?.group || '',
-    webhook:'', signing_secret:'', clear_signing_secret:false}
+    kind:profile?.kind || 'webhook', webhook:'', signing_secret:'', clear_signing_secret:false,
+    app_id:profile?.app_id || '', chat_id:profile?.chat_id || '', app_secret:''}
   editor.value = {profile, draft}
 }
 
@@ -89,7 +91,7 @@ onMounted(load)
         <li v-for="profile in profiles" :key="profile.id">
           <div class="profile-meta">
             <strong>{{ profile.name }}</strong>
-            <small>群 {{ profile.group }} · 项目 {{ profile.project }}</small>
+            <small>群 {{ profile.group }} · 项目 {{ profile.project }} · {{ profile.kind === 'app' ? '企业自建应用' : '群 Webhook' }}</small>
           </div>
           <div class="profile-actions">
             <button class="secondary" type="button" :aria-label="`编辑 ${profile.name}`" :disabled="!!editor || !!restoreTarget" @click="begin(profile)">编辑</button>
@@ -108,19 +110,29 @@ onMounted(load)
         <h3>{{ editor.profile ? `编辑 ${editor.profile.name}` : '新增飞书配置' }}</h3>
         <fieldset :disabled="saving || confirmingEdit">
           <div class="settings-grid">
+            <div><label for="feishu-kind">接入方式</label><select id="feishu-kind" v-model="editor.draft.kind" :disabled="!!editor.profile"><option value="webhook">群自定义机器人 Webhook</option><option value="app">企业自建应用机器人</option></select></div>
             <div><label for="feishu-name">配置名称</label><input id="feishu-name" v-model.trim="editor.draft.name" placeholder="例如 测试群通知" maxlength="80" required></div>
             <div><label for="feishu-project">项目名称</label><input id="feishu-project" v-model.trim="editor.draft.project" maxlength="80" required></div>
             <div><label for="feishu-group">飞书群名称</label><input id="feishu-group" v-model.trim="editor.draft.group" maxlength="80" required></div>
-            <div><label for="feishu-webhook">机器人 Webhook</label><input id="feishu-webhook" v-model.trim="editor.draft.webhook" type="password" autocomplete="off" :required="!editor.profile || editor.draft.group !== editor.profile.group" :placeholder="editor.profile ? '留空保留原地址' : '粘贴群机器人的 Webhook'"></div>
-            <div><label for="feishu-sign">签名密钥（可选）</label><input id="feishu-sign" v-model.trim="editor.draft.signing_secret" type="password" autocomplete="off" :disabled="editor.draft.clear_signing_secret" :placeholder="editor.profile?.has_signing_secret && !editor.draft.webhook ? '留空保留原密钥' : '机器人开启签名时填写'"></div>
+            <template v-if="editor.draft.kind === 'webhook'">
+              <div><label for="feishu-webhook">机器人 Webhook</label><input id="feishu-webhook" v-model.trim="editor.draft.webhook" type="password" autocomplete="off" :required="!editor.profile || editor.draft.group !== editor.profile.group" :placeholder="editor.profile ? '留空保留原地址' : '粘贴群机器人的 Webhook'"></div>
+              <div><label for="feishu-sign">签名密钥（可选）</label><input id="feishu-sign" v-model.trim="editor.draft.signing_secret" type="password" autocomplete="off" :disabled="editor.draft.clear_signing_secret" :placeholder="editor.profile?.has_signing_secret && !editor.draft.webhook ? '留空保留原密钥' : '机器人开启签名时填写'"></div>
+            </template>
+            <template v-else>
+              <div><label for="feishu-app-id">App ID</label><input id="feishu-app-id" v-model.trim="editor.draft.app_id" placeholder="cli_..." required></div>
+              <div><label for="feishu-app-secret">App Secret</label><input id="feishu-app-secret" v-model.trim="editor.draft.app_secret" type="password" autocomplete="off" :required="!editor.profile || editor.draft.app_id !== editor.profile.app_id" :placeholder="editor.profile ? '留空保留原密钥' : '填写应用密钥'"></div>
+              <div><label for="feishu-chat-id">目标群 ID</label><input id="feishu-chat-id" v-model.trim="editor.draft.chat_id" placeholder="oc_..." required></div>
+            </template>
           </div>
-          <label v-if="editor.profile?.has_signing_secret && !editor.draft.webhook && !editor.draft.signing_secret" class="redact-choice"><input type="checkbox" v-model="editor.draft.clear_signing_secret">清除已保存的签名密钥</label>
-          <p class="hint">实际收件群由 Webhook 决定。更换地址后需要填写新机器人的签名密钥（如果开启了签名）。</p>
+          <label v-if="editor.draft.kind === 'webhook' && editor.profile?.has_signing_secret && !editor.draft.webhook && !editor.draft.signing_secret" class="redact-choice"><input type="checkbox" v-model="editor.draft.clear_signing_secret">清除已保存的签名密钥</label>
+          <p v-if="editor.draft.kind === 'webhook'" class="hint">实际收件群由 Webhook 决定。更换地址后需要填写新机器人的签名密钥（如果开启了签名）。</p>
+          <p v-else class="hint">在飞书开放平台启用并发布应用机器人，申请以应用身份发消息的权限，并将机器人加入目标群。实际收件群由群 ID 决定。</p>
         </fieldset>
         <div v-if="confirmingEdit" class="review" role="group" aria-label="确认修改">
           <p>更新「{{ editor.profile.name }}」？上一版会保留。</p>
           <p class="hint">保存后的配置为「{{ editor.draft.name }}」，目标群为「{{ editor.draft.group }}」，项目为「{{ editor.draft.project }}」。</p>
           <p v-if="editor.draft.webhook || editor.draft.signing_secret || editor.draft.clear_signing_secret" class="hint">这次修改包含 Webhook 或签名设置。</p>
+          <p v-if="editor.draft.kind === 'app'" class="hint">App ID 为 {{ editor.draft.app_id }}，目标群 ID 为 {{ editor.draft.chat_id }}。{{ editor.draft.app_secret ? '这次将更新应用密钥。' : '' }}</p>
           <div class="profile-actions">
             <button class="secondary" type="button" :disabled="saving" @click="save">确认更新</button>
             <button class="secondary" type="button" :disabled="saving" @click="confirmingEdit = false">返回编辑</button>
