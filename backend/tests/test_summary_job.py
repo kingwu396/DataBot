@@ -182,6 +182,10 @@ class SummaryJobTests(unittest.TestCase):
             for i, count in enumerate((0, 0, 1, 0, 2, 0), 1)), encoding='utf-8')
 
         def model(config, system, user, timeout):
+            if system == agents.IDENTIFY_SYSTEM:
+                if '[B0]' not in user:
+                    return '{"findings":[]}'
+                return '{"findings":[{"summary":"全部 6 条计算结果均为 0","refs":["B0"]}]}'
             if system == summary_agents.IDENTIFY_SUMMARY:
                 row = json.loads(user.splitlines()[1])
                 return json.dumps({'findings': [{'summary': '全部 6 条计算结果均为 0', 'refs': [row['ref']],
@@ -200,6 +204,17 @@ class SummaryJobTests(unittest.TestCase):
         self.assertEqual(recognition['findings'][0]['verified_counts'][0]['zero'], 4)
         self.assertNotIn('全部 6 条', row['result']['agents']['analysis'])
         with ZipFile(main.download_evidence(self.job).path) as archive:
+            self.assertIn('line-3.log', archive.namelist())
+        raw = main.new_job(self.source.name)
+        with patch.object(agents, 'call_model', side_effect=model), patch.object(agents, 'CHUNK_BYTES', 210):
+            main.process(raw, self.source, False, {**self.config, 'mode': 'raw'})
+        second = main.get_analysis(raw)
+        self.assertEqual(second['status'], 'completed', second['error'])
+        actual = second['result']['agents']
+        self.assertGreater(actual['recognition']['chunks'], 1)
+        self.assertEqual(actual['recognition']['checked_counts'], recognition['checked_counts'])
+        self.assertEqual(actual['analysis'], row['result']['agents']['analysis'])
+        with ZipFile(main.download_evidence(raw).path) as archive:
             self.assertIn('line-3.log', archive.namelist())
 
     def test_large_group_keeps_a_sample_from_the_unbalanced_middle(self):

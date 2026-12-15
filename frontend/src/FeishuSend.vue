@@ -9,7 +9,7 @@ const opened = ref(false), preparing = ref(false), loadingProfiles = ref(false),
 const message = ref(''), error = ref(''), historyError = ref('')
 let sequence = 0
 let profileSequence = 0
-const labels = {sent:'已发送', failed:'失败', unknown:'送达待确认', sending:'发送中'}
+const labels = {sent:'已发送', partial:'部分已发送', failed:'失败', unknown:'送达待确认', sending:'发送中'}
 const date = new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hourCycle:'h23'})
 
 function post(path, payload) {
@@ -66,11 +66,11 @@ watch(() => props.settingsVersion, () => { if (opened.value) loadDestinations() 
 
 async function send() {
   if (!preview.value?.configured || preparing.value || loadingProfiles.value || sending.value) return
-  if (!window.confirm(`把预览中的消息发送到「${preview.value.group}」？`)) return
+  if (!window.confirm(`立即发送预览中的 ${preview.value.messages.length} 条消息到「${preview.value.group}」？`)) return
   sending.value = true; message.value = ''; error.value = ''
   try {
     const result = await post('send', {redact:redact.value, profile_id:preview.value.profile_id, preview_id:preview.value.preview_id})
-    if (result.status === 'sent') message.value = '飞书已接收这条消息。'
+    if (result.status === 'sent') message.value = `飞书已接收 ${result.sent} 条消息。`
     else error.value = result.error || '送达状态未确认，请先检查飞书群。'
   } catch (exc) { error.value = exc.message }
   finally { sending.value = false; await reloadHistory() }
@@ -81,6 +81,7 @@ async function send() {
   <details class="feishu-send result-details" @toggle="toggle">
     <summary>预览并发送到飞书</summary>
     <div class="preview-body">
+      <p class="hint">按自动告警格式发送本次结果。确认后立即发送一般告警和提示摘要。</p>
       <div v-if="profiles.length" class="target-select">
         <label for="feishu-send-profile">选择飞书发送配置</label>
         <select id="feishu-send-profile" v-model="profileId" :disabled="loadingProfiles || sending" @change="changePreview">
@@ -93,9 +94,11 @@ async function send() {
       <label class="redact-choice"><input type="checkbox" v-model="redact" :disabled="sending || loadingProfiles">发送前脱敏</label>
       <p v-if="!redact" class="hint">已关闭脱敏。请确认预览里可以发送的内容。</p>
       <p v-if="preparing" class="hint" role="status">正在生成预览…</p>
-      <pre v-if="preview" class="message-preview">{{ preview.text }}</pre>
+      <div v-if="preview" class="message-previews" aria-label="飞书消息预览">
+        <pre v-for="(text, index) in preview.messages" :key="index" class="message-preview">{{ text }}</pre>
+      </div>
       <div class="send-actions">
-        <button class="secondary" type="button" :disabled="!preview?.configured || preparing || loadingProfiles || sending" @click="send">{{ sending ? '发送中…' : '发送到飞书' }}</button>
+        <button class="secondary" type="button" :disabled="!preview?.configured || preparing || loadingProfiles || sending" @click="send">{{ sending ? '发送中…' : preview ? `立即发送 ${preview.messages.length} 条到飞书` : '发送到飞书' }}</button>
         <button class="refresh-action" type="button" :disabled="preparing || loadingProfiles || sending" @click="loadDestinations">刷新预览</button>
       </div>
       <p v-if="message" class="hint" role="status">{{ message }}</p>
@@ -120,7 +123,8 @@ async function send() {
 .target { margin: 0; font-size: 13px; color: #536782; }
 .target strong { margin-left: 8px; color: #17243b; }
 .preview-body .redact-choice { margin: 12px 0; }
-.message-preview { max-height: 20rem; font: inherit; font-size: 13px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.message-previews { max-height: 28rem; overflow: auto; }
+.message-preview { font: inherit; font-size: 13px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .send-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .refresh-action { border: 0; background: transparent; color: #315cc8; padding: 8px 4px; font-size: 13px; }
 .refresh-action:disabled { opacity: .5; }

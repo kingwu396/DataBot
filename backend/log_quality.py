@@ -42,6 +42,51 @@ BUSINESS_PATTERNS = {
 }
 
 
+QUANTIFIED_SCOPE = re.compile(r'(?:全部|所有|每个|全批|均|每条|全都|都(?:是|没有|为|返回|匹配))')
+COUNT_CONCLUSION = re.compile(r'\d|为零|零条|为空|无结果|无匹配|未匹配')
+COUNT_TOPICS = {'result_rows': re.compile(r'结果|返回|产出'), 'matched_income_rules': re.compile(r'收入|匹配')}
+
+
+def check_quantities(finding, source_stats, *, claims=(), ref_groups=None, repeated=False):
+    numeric = COUNT_CONCLUSION.search(finding['summary'])
+    relevant = {(group, metric) for group, metric in source_stats if numeric and COUNT_TOPICS[metric].search(finding['summary'])}
+    submitted = set()
+    valid = isinstance(claims, (list, tuple))
+    if valid:
+        for claim in claims:
+            if (not isinstance(claim, dict) or not isinstance(claim.get('ref'), str)
+                    or not ref_groups or claim['ref'] not in ref_groups):
+                valid = False
+                break
+            metric = claim.get('metric')
+            key = (ref_groups[claim['ref']], metric) if isinstance(metric, str) else None
+            expected = source_stats.get(key)
+            if not expected or any(type(claim.get(field)) is not int or claim[field] != expected[field]
+                                   for field in ('zero', 'positive')):
+                valid = False
+                break
+            submitted.add(key)
+    selected = relevant | submitted
+    if selected:
+        finding['verified_counts'] = [{'metric': COUNT_LABELS[metric], **source_stats[group, metric]}
+                                      for group, metric in sorted(selected)]
+        statistic_lines = {row[key] for row in finding['verified_counts'] for key in ('zero_line', 'positive_line') if key in row}
+        finding['lines'] = sorted(set(finding['lines']) | statistic_lines)
+        label = '、'.join(sorted({COUNT_LABELS[metric] for _, metric in selected}))
+        finding['summary'] = f'{label}有零值记录，实际分布见原文统计，业务影响待确认'
+        if not any(row['zero'] for row in finding['verified_counts']):
+            finding['summary'] = f'{label}分布见原文统计，业务影响待确认'
+        if not finding['error_record_count']:
+            finding.update(kind='待确认线索', severity='待确认')
+    elif numeric and QUANTIFIED_SCOPE.search(finding['summary']) and repeated:
+        finding['summary'] = '代表记录提示数量或结果可能存在差异，整组情况待原文复核'
+        valid = False
+    finding['quantity_validation'] = ('verified' if valid and selected and submitted == selected
+                                       else 'corrected' if selected else 'pending' if not valid else None)
+    if not valid or submitted != selected:
+        finding['needs_review'] = True
+
+
 def count_fact(sample):
     for name, pattern in COUNT_PATTERNS:
         match = pattern.search(sample)

@@ -19,11 +19,14 @@ OTHER_HOOK = 'https://open.feishu.cn/open-apis/bot/v2/hook/synthetic-other-12345
 
 
 def analysis_result():
-    return {'agents': {
+    return {'evidence_backup': {'status': 'completed'}, 'agents': {
         'brief': [{'id':'F1', 'summary':'导入失败 token=nonreal-token <at user_id="all">团队</at>',
                    'next_step':'核对 192.0.2.7 的导入配置'}],
-        'recognition': {'findings':[{'id':'F1', 'evidence_verified':True, 'lines':[21,22],
-                                     'evidence':'2026-12-10 09:20:31,123 sync.py[line:42] ERROR: raw-only'}]},
+        'recognition': {'complete': True, 'findings': [
+            {'id': 'F1', 'evidence_verified': True, 'lines': [21,22], 'event_ids': ['run-21'],
+             'kind': '明确错误', 'severity': '一般', 'summary': '导入失败 token=nonreal-token <at user_id="all">团队</at>',
+             'evidence': '2026-12-10 09:20:31,123 sync.py[line:42] ERROR: raw-only'},
+        ]},
     }}
 
 
@@ -70,11 +73,12 @@ class FeishuTests(unittest.TestCase):
         self.assertEqual(S_IMODE(self.config_path.stat().st_mode), 0o600)
         self.restart()
         self.assertEqual(main.get_feishu_settings(), {'profiles':[settings]})
-        plain = self.preview(redact=False)['text']
+        plain, = self.preview(redact=False)['messages']
         self.assertIn('nonreal-token', plain)
         self.assertIn('192.0.2.7', plain)
         self.assertNotIn('<at ', plain)
         preview = self.preview()
+        message, = preview['messages']
         with patch.object(feishu, 'build_opener') as opener:
             opener.return_value.open.return_value = io.BytesIO(b'{"code": 0}')
             result = self.send(preview)
@@ -82,17 +86,18 @@ class FeishuTests(unittest.TestCase):
         self.assertEqual(outbound.full_url, HOOK)
         payload = json.loads(outbound.data)
         self.assertEqual(payload['msg_type'], 'text')
-        self.assertEqual(payload['content']['text'], preview['text'])
+        self.assertEqual(payload['content']['text'], message)
         self.assertRegex(payload['timestamp'], r'^\d+$')
         self.assertRegex(payload['sign'], r'^[A-Za-z0-9+/]{43}=$')
         for value in ('nonreal-token', '192.0.2.7', 'raw-only', 'original-private-filename'):
-            self.assertNotIn(value, preview['text'])
-        self.assertIn('2026-12-10 09:20:31,123', preview['text'])
-        self.assertIn(f'{self.job[:12]}/F1（原文第 21、22 行）', preview['text'])
+            self.assertNotIn(value, message)
+        self.assertIn('2026-12-10 09:20:31,123', message)
+        self.assertIn(f'证据编号：{self.job[:12]}/F1', message)
+        self.assertIn('本窗口新增引用 1 条', message)
         self.assertEqual(result['status'], 'sent')
         record, = main.feishu_history(self.job)
         self.assertEqual(record['target_group'], '本地模拟群')
-        for value in (HOOK, 'synthetic-secret', preview['text']):
+        for value in (HOOK, 'synthetic-secret', message):
             self.assertNotIn(value, json.dumps(record))
 
     def test_unconfigured_and_stale_previews_cannot_send(self):
@@ -129,7 +134,7 @@ class FeishuTests(unittest.TestCase):
             self.preview()
         self.assertEqual(no_selection.exception.status_code, 400)
         old_preview = self.preview(profile_id=legacy['id'])
-        self.assertIn('项目：旧项目', old_preview['text'])
+        self.assertIn('项目：旧项目', old_preview['messages'][0])
         with patch.object(feishu, 'deliver', return_value=('sent', None)) as network:
             with self.assertRaises(HTTPException) as mismatch:
                 self.send(old_preview, profile_id=second['id'])
@@ -215,7 +220,7 @@ class FeishuTests(unittest.TestCase):
                 self.job = main.new_job('shared.log')
                 main.update(self.job, status='completed', result=json.dumps(analysis_result()))
                 preview = self.preview()
-                self.assertIn(feishu.result_link(self.job, 'F1'), preview['text'])
+                self.assertIn(feishu.result_link(self.job, 'F1'), preview['messages'][0])
                 with patch.object(feishu, 'deliver', return_value=(status, None)):
                     self.assertEqual(self.send(preview)['status'], status)
                 self.assertEqual(main.delete_analyses(main.DeleteAnalysesRequest(ids=[self.job])),
@@ -226,3 +231,24 @@ class FeishuTests(unittest.TestCase):
                     self.send(preview)
                 self.assertEqual(archived.exception.status_code, 409)
                 receiver.assert_not_called()
+
+    def test_failed_message_stops_the_batch_and_keeps_previously_sent_links(self):
+        self.configure()
+        result = analysis_result()
+        findings = result['agents']['recognition']['findings']
+        for number in (2, 3):
+            findings.append({**findings[0], 'id': f'F{number}', 'event_ids': [f'event-{number}'],
+                             'evidence': f'sync.py[line:{number}] ERROR: 其他故障 {number}'})
+        main.update(self.job, result=json.dumps(result))
+        preview = self.preview()
+        self.assertEqual(len(preview['messages']), 3)
+        with patch.object(main.time, 'sleep'), patch.object(
+            feishu, 'deliver', side_effect=[('sent', None), ('failed', '模拟拒收')],
+        ) as network:
+            receipt = self.send(preview)
+        self.assertEqual((receipt['status'], receipt['sent'], receipt['total']), ('partial', 1, 3))
+        self.assertIn('第 2 条', receipt['error'])
+        self.assertEqual([call.args[1] for call in network.call_args_list], preview['messages'][:2])
+        self.assertEqual(main.feishu_history(self.job)[0]['status'], 'partial')
+        self.assertEqual(main.delete_analyses(main.DeleteAnalysesRequest(ids=[self.job])),
+                         {'deleted': 0, 'archived': 1})

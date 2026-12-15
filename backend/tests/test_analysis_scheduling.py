@@ -185,6 +185,35 @@ class AnalysisSchedulingTests(unittest.TestCase):
         self.assertEqual(len(main.alerts.candidates(row['result'], True)), 3)
         self.assertEqual(row['result']['evidence_backup']['verified_records'], 3)
 
+    def test_same_faults_produce_matching_report_alerts_and_evidence(self):
+        lines = [fixture.log('同步失败', location=10),
+                 fixture.log('导出日报详情失败: 缺少输入', 'WARNING', location=30)]
+
+        def model(config, system, user, timeout):
+            if system == agents.CHECK_FAILURE_SYSTEM:
+                ref = batch_input(user)[0]['ref']
+                return json.dumps({'findings': [{'summary': '日报导出失败', 'refs': [ref],
+                                                'kind': '明确错误', 'severity': '一般'}]})
+            if system.startswith(summary_agents.IDENTIFY_SUMMARY.splitlines()[0]):
+                ref = json.loads(user.splitlines()[1])['ref']
+                return json.dumps({'findings': [{'summary': '同步失败', 'refs': [ref],
+                                                'kind': '明确错误', 'severity': '一般'}]})
+            # The raw model initially mistakes the failed export for a harmless warning.
+            return fixture.fake_model(config, system, user, timeout)
+
+        def outputs(mode):
+            row = self.inspect(lines, mode, model)
+            self.assertEqual(row['status'], 'completed', row['error'])
+            result = row['result']
+            choices = main.alerts.candidates(result, True)
+            self.assertEqual(len(choices), 2)
+            with ZipFile(main.download_evidence(row['id']).path) as archive:
+                evidence = [archive.read(f'line-{n}.log') for n in (1, 2)]
+            return choices, evidence, {k: result['agents'][k] for k in (
+                'analysis', 'analysis_report', 'brief', 'analysis_finding_ids')}
+
+        self.assertEqual(outputs('raw'), outputs('summary'))
+
     def test_unconfirmed_export_cannot_complete_or_send(self):
         def incomplete(_config, system, _user, _timeout):
             self.assertEqual(system, agents.CHECK_FAILURE_SYSTEM)

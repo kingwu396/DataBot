@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from analysis_cancel import check_cancelled
+
 BLOCK_BYTES = 1024 * 1024
 ANCHOR_BYTES = 4096
 
@@ -47,6 +49,7 @@ class Window:
 
 
 def check_time(deadline):
+    check_cancelled()
     if time.monotonic() >= deadline:
         raise RuntimeError('已达到时间限制，本次增量巡检未完成')
 

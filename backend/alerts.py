@@ -4,13 +4,16 @@ import hashlib
 import json
 import re
 from datetime import datetime
+from functools import cache
+from itertools import batched
 from uuid import uuid4
+from zipfile import BadZipFile, ZipFile
 
 from pydantic import BaseModel, Field
 
 import feishu
 import feishu_profiles
-from evidence import EXPORT_FAILURE
+from evidence import EXPORT_FAILURE, LEVEL, START
 from inspection_schedule import TIME_ZONE, next_daily_run
 from log_preview import IDENTIFIER
 
@@ -19,6 +22,8 @@ HEADER = re.compile(r'([\w.\-/]+)\[line:(\d+)\]\s*(?:INFO|WARN(?:ING)?|ERROR|CRI
 WARNING = re.compile(r'\]\s*WARN(?:ING)?\s*:', re.I)
 VARIABLE = re.compile(r'(\b(?:request[_ -]?id|task[_ -]?id|uuid|trace[_ -]?id)\s*[=:]\s*)[\w-]+', re.I)
 WINDOW_MINUTES = 60
+DIGEST_ITEMS = 8
+MAX_MESSAGE_LINES = 12
 
 
 class AlertSettings(BaseModel):
@@ -142,7 +147,7 @@ def candidates(result, should_redact):
     advice.update({entry['id']: entry['next_step'] for entry in agents.get('brief', [])})
     groups = {}
     for item in recognition.get('findings', []):
-        severity = item['severity']
+        severity = item.get('severity')
         evidence = item.get('evidence', '')
         expected_kind = '普通提示' if severity == '提示' else '明确错误'
         if (severity not in LEVELS or item['kind'] != expected_kind or not item.get('evidence_verified')
@@ -154,7 +159,7 @@ def candidates(result, should_redact):
             continue
         if severity == '提示' and not WARNING.search(evidence):
             continue
-        events = set(item['event_ids'])
+        events = set(item.get('event_ids', []))
         if not events:
             continue
         key = fingerprint(item)
@@ -176,27 +181,116 @@ def clock_text(timestamp):
     return datetime.fromtimestamp(timestamp, TIME_ZONE).strftime('%m-%d %H:%M:%S')
 
 
-def issue_text(case):
-    text = (f"异常时间：{case['log_time']}\n问题：{case['summary']}\n排查建议：{case['next_step']}\n"
+def evidence_record_levels(path):
+    levels = {}
+    try:
+        with ZipFile(path) as archive:
+            for record in json.loads(archive.read('manifest.json'))['records']:
+                with archive.open(record['file']) as source:
+                    header = source.read(400).partition(b'\n')[0].decode('utf-8', errors='replace')
+                level = LEVEL.search(header) if START.match(header) else None
+                for line in record['cited_lines']:
+                    levels[line] = (record['record_line'], level[1].upper() if level else None)
+    except (OSError, BadZipFile, KeyError, ValueError):
+        return {}
+    return levels
+
+
+def evidence_notes(result, evidence_dir, job_id):
+    findings = (result.get('agents') or {}).get('recognition', {}).get('findings', [])
+    levels = evidence_record_levels(evidence_dir / f'{job_id}.zip')
+    notes = {}
+    for item in findings:
+        lines = sorted(set(item.get('lines', [])))
+        fields = [f"异常类型：{item['kind']}"]
+        if lines:
+            listing = '、'.join(str(line) for line in lines[:MAX_MESSAGE_LINES])
+            if len(lines) > MAX_MESSAGE_LINES:
+                listing += f' 等 {len(lines)} 行，完整行号见巡检结果'
+            fields.append(f'证据原文行号：{listing}')
+        if lines and all(line in levels for line in lines):
+            records = dict(levels[line] for line in lines)
+            errors = sum(level == 'ERROR' for level in records.values())
+            fields.append(f'引用 ERROR：{errors} 条')
+        elif 'error_record_count' in item:
+            # Legacy evidence may be unavailable. Its stored total includes CRITICAL and FATAL.
+            fields.append(f"引用报错记录：{item['error_record_count']} 条（ERROR 条数未核验）")
+        else:
+            fields.append('引用 ERROR：条数未核验')
+        notes[item['id']] = '\n'.join(fields) + '\n'
+    return notes
+
+
+def issue_text(case, evidence_note):
+    text = (f"异常时间：{case['log_time']}\n问题：{case['summary']}\n"
+            f"{evidence_note(case)}排查建议：{case['next_step']}\n"
             f"证据编号：{case['analysis_id'][:12]}/{case['evidence_id']}")
     link = feishu.result_link(case['analysis_id'], case['evidence_id'])
     return text + (f"\n查看巡检结果：{link}" if link else '')
 
 
-def queue(db, kind, case, now, *, text=None):
-    if text is None:
-        title = {'severe':'严重告警', 'general':'一般告警', 'upgrade':'告警升级', 'recovery':'已人工确认恢复'}[kind]
-        text = (f"DataBot {title}\n项目：{case['project']}\n级别：{case['severity']}\n"
-                f"累计引用 {case['occurrences']} 条；最近发现 {clock_text(case['latest_at'])}（北京时间）\n\n"
-                f"{issue_text(case)}")
-        if kind == 'general':
-            text += f"\n本窗口新增引用 {case['pending_count']} 条。"
+def alert_text(kind, case, evidence_note):
+    title = {'severe': '严重告警', 'general': '一般告警', 'upgrade': '告警升级'}[kind]
+    text = (f"DataBot {title}\n项目：{case['project']}\n级别：{case['severity']}\n"
+            f"累计引用 {case['occurrences']} 条；最近发现 {clock_text(case['latest_at'])}（北京时间）\n\n"
+            f"{issue_text(case, evidence_note)}")
+    if kind == 'general':
+        text += f"\n本窗口新增引用 {case['pending_count']} 条。"
+    return text
+
+
+def digest_text(hints, evidence_note):
+    text = (f"DataBot 每日提示摘要\n项目：{hints[0]['project']}\n"
+            f"{len(hints)} 类提示，新增引用 {sum(row['pending_count'] for row in hints)} 条。")
+    for row in hints[:DIGEST_ITEMS]:
+        text += f"\n\n{issue_text(row, evidence_note)}\n新增引用 {row['pending_count']} 条。"
+    if len(hints) > DIGEST_ITEMS:
+        text += '\n\n其余提示可在 DataBot 的告警记录查看。'
+    return text
+
+
+def redact_delivery(text):
+    # Keep program-generated links while redacting any URLs in log-derived fields.
+    parts = re.split(r'(http://127\.0\.0\.1:5173/\?analysis=[0-9a-f]{32}&finding=F[0-9]+)', text)
+    return ''.join(part if index % 2 else feishu.redact(part) for index, part in enumerate(parts))
+
+
+def manual_messages(row, project, should_redact, evidence_dir):
+    if row['status'] != 'completed':
+        raise ValueError('请选择已完成的分析结果')
+    result = row['result'] or {}
+    findings = sorted(candidates(result, should_redact).values(), key=lambda finding: -LEVELS[finding['severity']])
+    if not findings:
+        raise ValueError('这条结果没有符合告警规则且已归档证据的问题')
+    notes = evidence_notes(result, evidence_dir, row['id'])
+
+    def note_for(case):
+        return notes[case['evidence_id']]
+
+    latest_at = result.get('completed_at')
+    if latest_at is None:
+        latest_at = datetime.fromisoformat(row['created_at']).timestamp() + (row['elapsed'] or 0)
+    project = feishu.plain_field(project, 80, should_redact)
+    messages, hints = [], []
+    for finding in findings:
+        count = len(finding['events'])
+        case = {**finding, 'analysis_id': row['id'], 'project': project, 'latest_at': latest_at,
+                'occurrences': count, 'pending_count': count}
+        if case['severity'] == '提示':
+            hints.append(case)
+        else:
+            messages.append(alert_text('severe' if case['severity'] == '严重' else 'general', case, note_for))
+    messages.extend(digest_text(batch, note_for) for batch in batched(hints, DIGEST_ITEMS))
+    return [redact_delivery(text) for text in messages] if should_redact else messages
+
+
+def queue(db, kind, case, now, text):
     db.execute('''INSERT INTO alert_deliveries
         (id,case_id,target,target_group,kind,created_at,status,text) VALUES (?,?,?,?,?,?,'pending',?)''',
         (uuid4().hex, case.get('id'), case['target'], case['target_group'], kind, now, text))
 
 
-def record_case(db, config, profile, key, finding, job_id, now):
+def record_case(db, config, profile, key, finding, job_id, now, evidence_note):
     previous = db.execute('''SELECT * FROM alert_cases WHERE target=? AND fingerprint=? AND recovered_at IS NULL''',
                           (config['target'], key)).fetchone()
     values = dict(previous) if previous else {
@@ -217,7 +311,8 @@ def record_case(db, config, profile, key, finding, job_id, now):
         if upgrade:
             db.execute("""UPDATE alert_deliveries SET status='cancelled'
                 WHERE case_id=? AND kind='general' AND status IN ('pending','failed')""", (values['id'],))
-        queue(db, 'upgrade' if upgrade else 'severe', values, now)
+        kind = 'upgrade' if upgrade else 'severe'
+        queue(db, kind, values, now, alert_text(kind, values, evidence_note))
     elif severity != '严重':
         values['pending_count'] += len(finding['events'])
         if severity == '一般' and values['due_at'] is None:
@@ -232,40 +327,35 @@ def record_case(db, config, profile, key, finding, job_id, now):
         analysis_id=excluded.analysis_id, evidence_id=excluded.evidence_id''', values)
 
 
-def collect(db, config, profile):
+def collect(db, config, profile, evidence_note):
     rows = db.execute('''SELECT i.*, a.result FROM alert_inputs i
         JOIN analyses a ON a.id=i.analysis_id WHERE i.target=? ORDER BY i.discovered_at,i.rowid LIMIT 20''',
                       (config['target'],)).fetchall()
     for row in rows:
         result = json.loads(row['result'])
-        queue_general(db, config['target'], row['discovered_at'])
+        queue_general(db, config['target'], row['discovered_at'], evidence_note)
         for key, finding in candidates(result, config['redact']).items():
-            record_case(db, config, profile, key, finding, row['analysis_id'], row['discovered_at'])
+            record_case(db, config, profile, key, finding, row['analysis_id'], row['discovered_at'], evidence_note)
         db.execute('DELETE FROM alert_inputs WHERE analysis_id=?', (row['analysis_id'],))
 
 
-def queue_general(db, target, now):
+def queue_general(db, target, now, evidence_note):
     for row in db.execute('''SELECT * FROM alert_cases WHERE target=? AND recovered_at IS NULL
         AND due_at<=? ORDER BY due_at''', (target, now)).fetchall():
-        queue(db, 'general', dict(row), now)
+        queue(db, 'general', dict(row), now, alert_text('general', row, evidence_note))
         db.execute('UPDATE alert_cases SET pending_count=0, due_at=NULL WHERE id=?', (row['id'],))
 
 
-def queue_due(db, config, now):
+def queue_due(db, config, now, evidence_note):
     target = config['target']
-    queue_general(db, target, now)
+    queue_general(db, target, now, evidence_note)
     if config['next_digest_at'] > now:
         return
     hints = db.execute('''SELECT * FROM alert_cases WHERE target=? AND severity='提示'
         AND pending_count>0 ORDER BY latest_at DESC''', (target,)).fetchall()
     if hints:
-        project = hints[0]['project']
-        text = f"DataBot 每日提示摘要\n项目：{project}\n{len(hints)} 类提示，新增引用 {sum(row['pending_count'] for row in hints)} 条。"
-        for row in hints[:8]:
-            text += f"\n\n{issue_text(row)}\n新增引用 {row['pending_count']} 条。"
-        if len(hints) > 8:
-            text += '\n\n其余提示可在 DataBot 的告警记录查看。'
-        queue(db, 'digest', {'target': target, 'target_group': hints[0]['target_group']}, now, text=text)
+        queue(db, 'digest', {'target': target, 'target_group': hints[0]['target_group']}, now,
+              digest_text(hints, evidence_note))
         db.executemany('UPDATE alert_cases SET pending_count=0 WHERE id=?', [(row['id'],) for row in hints])
     db.execute('UPDATE alert_settings SET next_digest_at=? WHERE id=1', (next_daily_run(config['digest_time'], now),))
 
@@ -292,15 +382,21 @@ def run(connect, config_path, now):
         profile = read_profile(config_path, config['profile_id'])
         if profile_problem(config, profile):
             return
-        collect(db, config, profile)
-        queue_due(db, config, now)
+        @cache
+        def notes_for(job_id):
+            analysis = db.execute('SELECT result FROM analyses WHERE id=?', (job_id,)).fetchone()
+            if not analysis or not analysis['result']:
+                return {}
+            return evidence_notes(json.loads(analysis['result']), config_path.parent / 'evidence', job_id)
+
+        def evidence_note(case):
+            return notes_for(case['analysis_id']).get(case['evidence_id'], '')
+
+        collect(db, config, profile, evidence_note)
+        queue_due(db, config, now, evidence_note)
         work = claim_delivery(db, config, now)
     if work:
-        text = work['text']
-        if config['redact']:
-            # Keep program-generated links while redacting any URLs in log-derived fields.
-            parts = re.split(r'(http://127\.0\.0\.1:5173/\?analysis=[0-9a-f]{32}&finding=F[0-9]+)', text)
-            text = ''.join(part if index % 2 else feishu.redact(part) for index, part in enumerate(parts))
+        text = redact_delivery(work['text']) if config['redact'] else work['text']
         status, error = feishu.deliver(profile, text)
         with connect() as db:
             db.execute("UPDATE alert_deliveries SET status=?, error=? WHERE id=? AND status='sending'",

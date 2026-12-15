@@ -4,7 +4,9 @@ import re
 import tempfile
 import unittest
 from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -60,6 +62,84 @@ class IncrementalTests(unittest.TestCase):
         with main.connect() as db:
             row = db.execute('SELECT state FROM inspection_checkpoints WHERE filename=?', (self.path.name,)).fetchone()
         return json.loads(row['state'])
+
+    def test_auto_selects_once_per_window_and_does_not_resend_the_whole_log(self):
+        self.config.pop('mode')
+        self.path.write_bytes(line('repeated') * 500)
+        with patch.object(agents, 'call_model', return_value='{"findings":[]}') as model:
+            first = self.run_inspection()
+            self.assertEqual(first['status'], 'completed', first['error'])
+            result = first['result']
+            self.assertEqual(result['agents']['recognition']['mode'], 'summary')
+            self.assertLess(result['local_summary']['summary_input_bytes'], result['local_summary']['raw_input_bytes'])
+            model.assert_called_once()
+            self.assertEqual(model.call_args.args[1], summary_agents.IDENTIFY_SUMMARY)
+            self.append(line('only-new'))
+            second = self.run_inspection()
+            self.assertEqual(second['status'], 'completed', second['error'])
+            self.assertEqual(second['result']['agents']['recognition']['mode'], 'raw')
+            self.assertEqual(model.call_count, 2)
+            self.assertEqual(model.call_args.args[1], agents.IDENTIFY_SYSTEM)
+            self.assertIn('only-new', model.call_args.args[2])
+            self.assertNotIn('repeated', model.call_args.args[2])
+
+    def test_auto_keeps_raw_when_summary_costs_more(self):
+        self.config['mode'] = 'auto'
+        self.path.write_bytes(b''.join(line(word) for word in 'abcdefghijaa'))
+        row = self.run_inspection()
+        self.assertEqual(row['status'], 'completed', row['error'])
+        cost = row['result']['local_summary']
+        self.assertGreater(cost['summary_input_bytes'], cost['raw_input_bytes'])
+        self.assertEqual(row['result']['agents']['recognition']['mode'], 'raw')
+        self.assertEqual(len(self.recognized), 12)
+
+    def test_stop_releases_incremental_slot_without_advancing_the_checkpoint(self):
+        self.path.write_bytes(line('confirmed'))
+        self.assertEqual(self.run_inspection()['status'], 'completed')
+        confirmed = self.checkpoint()['checkpoint']
+        self.append(line('unconfirmed'))
+        job = main.new_job(self.path.name, incremental=True)
+        started, release = Event(), Event()
+
+        def paused_model(*args):
+            started.set()
+            release.wait(timeout=5)
+            return self.model(*args)
+
+        with ThreadPoolExecutor(max_workers=1) as worker, patch.object(agents, 'call_model', side_effect=paused_model) as model:
+            try:
+                running = worker.submit(main.inspect_file, job, self.path, self.config)
+                self.assertTrue(started.wait(timeout=2))
+                self.assertEqual(main.stop_analysis(job)['status'], 'stopping')
+                running.result(timeout=2)
+                model.assert_called_once()
+                row = main.get_analysis(job)
+                self.assertEqual(row['status'], 'cancelled')
+                self.assertEqual(row['result']['recognition_progress']['segments'][0]['status'], 'interrupted')
+                self.assertEqual(self.checkpoint()['checkpoint'], confirmed)
+                self.assertEqual(main.stop_analysis(job)['status'], 'cancelled')
+                self.assertFalse(release.is_set())
+            finally:
+                release.set()
+
+        self.append(line('new data'))
+        retried = self.run_inspection()
+        self.assertEqual(retried['status'], 'completed')
+        self.assertEqual(retried['result']['inspection']['first_line'], 2)
+        self.assertEqual(retried['result']['inspection']['last_line'], 2)
+        self.assertEqual(main.get_analysis(job)['status'], 'cancelled')
+        self.assertEqual(self.run_inspection()['result']['inspection']['first_line'], 3)
+
+    def test_stop_a_pending_upload_cleans_up_without_model_calls(self):
+        self.path.write_bytes(line('uploaded'))
+        job = main.new_job(self.path.name)
+        with patch.object(agents, 'call_model') as model:
+            self.assertEqual(main.stop_analysis(job)['status'], 'stopping')
+            main.process(job, self.path, True, self.config)
+            model.assert_not_called()
+        self.assertEqual(main.get_analysis(job)['status'], 'cancelled')
+        self.assertFalse(self.path.exists())
+        self.assertEqual(main.delete_analyses(main.DeleteAnalysesRequest(ids=[job])), {'deleted': 1, 'archived': 0})
 
     def test_appends_keep_original_positions_and_empty_run_uses_no_model(self):
         first, second = line('first'), line('second')

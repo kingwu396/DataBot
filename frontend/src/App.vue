@@ -10,9 +10,11 @@ import FeishuSettings from './FeishuSettings.vue'
 import FeishuSend from './FeishuSend.vue'
 import AutoAlerts from './AutoAlerts.vue'
 const logs = ref([]), selected = ref(''), file = ref(null), source = ref('existing')
-const analysisMode = ref('raw')
 const incremental = ref(false)
 const job = ref(null), history = ref([]), error = ref(''), busy = ref(false)
+const stopRequested = ref(false)
+const activeStatuses = ['pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up', 'stopping']
+const statusLabels = {completed:'已完成', partial:'部分识别', failed:'失败', cancelled:'已停止', stopping:'正在停止'}
 const linkedFinding = ref('')
 const linkedIssue = computed(() => job.value?.result?.agents?.recognition?.findings?.find(item => item.id === linkedFinding.value))
 const failureTitle = computed(() => ({
@@ -20,8 +22,8 @@ const failureTitle = computed(() => ({
   verifying: '巡检位置未确认',
 })[job.value?.result?.failure_stage] || '分析未完成')
 const historyTab = ref('completed'), selectedHistory = ref([]), historyMessage = ref(''), deleting = ref(false)
-const groups = [{id:'completed',label:'分析成功'}, {id:'partial',label:'部分识别'}, {id:'failed',label:'分析失败'}, {id:'active',label:'进行中'}]
-const groupOf = item => ['completed','partial','failed'].includes(item.status) ? item.status : 'active'
+const groups = [{id:'completed',label:'分析成功'}, {id:'partial',label:'部分识别'}, {id:'failed',label:'分析失败'}, {id:'cancelled',label:'已停止'}, {id:'active',label:'进行中'}]
+const groupOf = item => activeStatuses.includes(item.status) ? 'active' : item.status
 const visibleHistory = computed(() => history.value.filter(item => groupOf(item) === historyTab.value))
 const allVisibleSelected = computed(() => visibleHistory.value.length > 0 && visibleHistory.value.every(item => selectedHistory.value.includes(item.id)))
 const analysisHtml = computed(() => DOMPurify.sanitize(marked.parse(job.value?.result?.agents?.presentation || job.value?.result?.agents?.analysis || ''), { FORBID_TAGS: ['img', 'style'] }))
@@ -73,9 +75,13 @@ async function deleteHistory(ids) {
 async function poll(id) {
   try {
     job.value = await api(`/api/analyses/${id}`)
-    if (['pending','running','recognizing','analyzing','rewriting','backing_up'].includes(job.value.status)) timer = setTimeout(() => poll(id), 1000)
-    else { busy.value = false; await refreshHistory() }
-  } catch (e) { error.value = e.message; busy.value = false }
+    if (activeStatuses.includes(job.value.status)) timer = setTimeout(() => poll(id), 1000)
+    else {
+      busy.value = false; stopRequested.value = false
+      if (job.value.status === 'cancelled') changeHistoryTab('cancelled')
+      await refreshHistory()
+    }
+  } catch (e) { error.value = e.message; busy.value = false; stopRequested.value = false }
 }
 async function start() {
   error.value = ''
@@ -84,12 +90,26 @@ async function start() {
   busy.value = true; job.value = null
   try {
     let task
-    if (source.value === 'existing') task = await api('/api/analyze', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:selected.value, mode:analysisMode.value, incremental:incremental.value})})
-    else { const form = new FormData(); form.append('file', file.value); form.append('mode', analysisMode.value); task = await api('/api/upload', {method:'POST', body:form}) }
+    if (source.value === 'existing') task = await api('/api/analyze', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:selected.value, incremental:incremental.value})})
+    else { const form = new FormData(); form.append('file', file.value); task = await api('/api/upload', {method:'POST', body:form}) }
     await poll(task.id)
   } catch (e) { error.value = e.message; busy.value = false }
 }
-function showHistory(item) { if (!busy.value) { linkedFinding.value = ''; job.value = item; error.value = '' } }
+function showHistory(item) {
+  if (busy.value) return
+  linkedFinding.value = ''
+  if (activeStatuses.includes(item.status)) { showScheduled(item.id); return }
+  job.value = item; error.value = ''
+}
+async function stopAnalysis() {
+  if (!job.value || !activeStatuses.includes(job.value.status) || stopRequested.value || job.value.status === 'stopping') return
+  stopRequested.value = true; error.value = ''
+  try {
+    await api(`/api/analyses/${job.value.id}/stop`, {method:'POST'})
+  } catch (e) {
+    error.value = e.message; stopRequested.value = false
+  }
+}
 async function showScheduled(id) {
   if (busy.value) return
   busy.value = true
@@ -142,6 +162,9 @@ onMounted(async () => {
     if (analysis && /^[0-9a-f]{32}$/.test(analysis)) {
       linkedFinding.value = params.get('finding') || ''
       await showScheduled(analysis)
+    } else {
+      const active = history.value.find(item => activeStatuses.includes(item.status))
+      if (active) await showScheduled(active.id)
     }
   } catch (e) { error.value = '无法连接本地服务，请检查启动脚本。' }
 })
@@ -164,12 +187,7 @@ onUnmounted(() => clearTimeout(timer))
           <div class="tabs"><button :class="{active:source==='existing'}" @click="source='existing'">现有日志</button><button :class="{active:source==='upload'}" @click="source='upload'">上传文件</button></div>
           <div v-if="source==='existing'"><label for="log">选择 predict 目录中的日志</label><select id="log" v-model="selected"><option v-if="!logs.length" value="">未找到日志</option><option v-for="item in logs" :key="item.name" :value="item.name">{{item.name}}　·　{{size(item.size)}}</option></select><p class="hint">直接读取原始文件，不修改文件内容。</p></div>
           <div v-else><label for="file">选择 .log 或 .txt 文件</label><input id="file" type="file" accept=".log,.txt,text/plain" @change="file=$event.target.files[0]"><p class="hint">上传后在本机分析，最大支持 300 MiB。</p></div>
-          <label for="analysis-mode">分析方式</label>
-          <select id="analysis-mode" v-model="analysisMode" :disabled="busy">
-            <option value="raw">逐段分析原文</option>
-            <option value="summary">大日志摘要分析</option>
-          </select>
-          <p v-if="analysisMode==='summary'" class="hint">本机读取本轮日志，模型查看每组摘要和代表原文。聚合可能省略单条记录的细节。</p>
+          <p class="hint">系统自动选择读法。重复内容多时合并分析，其他情况逐段读原文。增量巡检只看本轮新增或待重试的内容。</p>
           <label v-if="source==='existing'" class="redact-choice"><input type="checkbox" v-model="incremental" :disabled="busy">增量巡检</label>
           <p v-if="source==='existing' && incremental" class="hint">首次从头读取，之后处理新增日志。失败的范围会在下次完整重跑。</p>
           <button class="primary" :disabled="busy" @click="start">{{busy ? '正在分析…' : source==='existing' && incremental ? '开始巡检' : '开始分析'}}</button><p v-if="error" class="error" role="alert">{{error}}</p>
@@ -194,10 +212,17 @@ onUnmounted(() => clearTimeout(timer))
           </div>
           <div v-if="!job" class="empty"><div class="empty-icon">⌁</div><strong>选择日志，开始第一次分析</strong><p>完成后将在这里显示异常统计与日志片段。</p></div>
           <div v-else-if="job.result?.inspection?.no_new_data" class="empty"><strong>暂无新增完整日志行</strong><p>下一次巡检会从已记录的位置继续。</p></div>
-          <div v-else-if="['pending','running','recognizing','analyzing','rewriting','backing_up'].includes(job.status)" class="empty"><div class="spinner"></div><strong>{{job.status==='recognizing' ? '异常识别 Agent 正在识别' : job.status==='analyzing' ? '问题分析 Agent 正在分析' : job.status==='rewriting' ? '正在整理分析结果' : job.status==='backing_up' ? '正在备份异常证据' : '正在扫描日志'}}</strong><RecognitionCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" :format-size="size" /><p>大文件可能需要一些时间，请保持页面打开。</p></div>
-          <div v-else-if="job.status==='failed'"><strong>{{failureTitle}}</strong><p class="error">{{job.error}}</p><details v-if="job.result?.agents?.analysis" class="result-details"><summary>查看已完成的问题分析</summary><div class="analysis-markdown" v-html="originalAnalysisHtml"></div></details><RecognitionCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" :format-size="size" /><details v-if="job.result?.recognition_progress?.findings?.length" class="result-details"><summary>查看已识别的发现（{{job.result.recognition_progress.findings.length}} 条）</summary><div v-for="(finding, index) in job.result.recognition_progress.findings" :key="index" class="example"><strong><span v-if="finding.id">{{finding.id}} · </span>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div></details><SegmentCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" /></div>
-          <div v-else-if="job.result"><div class="result-meta">{{job.status==='partial' ? '部分识别，未覆盖全部日志' : job.result.agents?.recognition.mode === 'summary' ? '摘要分析已完成' : job.result.agents ? '分析已完成' : '规则扫描记录'}} <span>{{job.elapsed}} 秒</span></div><div class="metrics"><div><span>日志记录</span><strong>{{job.result.counts.records.toLocaleString()}}</strong></div><div><span>错误记录</span><strong>{{job.result.counts.error.toLocaleString()}}</strong></div><div><span>警告记录</span><strong>{{job.result.counts.warning.toLocaleString()}}</strong></div></div><p class="hint">规则统计可能重叠；本地展示的片段可能含敏感信息。</p>
+          <div v-else-if="activeStatuses.includes(job.status)" class="empty"><div class="spinner"></div><strong>{{stopRequested || job.status==='stopping' ? '正在停止分析…' : job.status==='recognizing' ? '异常识别 Agent 正在识别' : job.status==='analyzing' ? '问题分析 Agent 正在分析' : job.status==='rewriting' ? '正在整理分析结果' : job.status==='backing_up' ? '正在备份异常证据' : '正在扫描日志'}}</strong><RecognitionCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" :format-size="size" /><button class="secondary" type="button" :disabled="stopRequested || job.status==='stopping'" @click="stopAnalysis">停止分析</button></div>
+          <div v-else-if="job.status==='failed' || job.status==='cancelled'"><strong>{{job.status==='cancelled' ? '分析已停止' : failureTitle}}</strong><p class="error">{{job.error}}</p><details v-if="job.result?.agents?.analysis" class="result-details"><summary>查看已完成的问题分析</summary><div class="analysis-markdown" v-html="originalAnalysisHtml"></div></details><RecognitionCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" :format-size="size" /><details v-if="job.result?.recognition_progress?.findings?.length" class="result-details"><summary>查看已识别的发现（{{job.result.recognition_progress.findings.length}} 条）</summary><div v-for="(finding, index) in job.result.recognition_progress.findings" :key="index" class="example"><strong><span v-if="finding.id">{{finding.id}} · </span>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div></details><SegmentCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" /></div>
+          <div v-else-if="job.result"><div class="result-meta">{{job.status==='partial' ? '部分识别，未覆盖全部日志' : job.result.agents ? '分析已完成' : '规则扫描记录'}} <span>{{job.elapsed}} 秒</span></div><div class="metrics"><div><span>日志记录</span><strong>{{job.result.counts.records.toLocaleString()}}</strong></div><div><span>错误记录</span><strong>{{job.result.counts.error.toLocaleString()}}</strong></div><div><span>警告记录</span><strong>{{job.result.counts.warning.toLocaleString()}}</strong></div></div><p class="hint">规则统计可能重叠；本地展示的片段可能含敏感信息。</p>
             <template v-if="job.result.agents">
+              <p v-if="job.result.automatic_selection" class="hint">
+                <template v-if="job.result.local_summary?.raw_input_bytes">
+                  已自动选择{{job.result.agents.recognition.mode === 'summary' ? '摘要' : '逐段'}}分析。
+                  首轮输入估算为逐段 {{size(job.result.local_summary.raw_input_bytes)}}，摘要 {{size(job.result.local_summary.summary_input_bytes)}}。
+                </template>
+                <template v-else>本轮记录少或没有可合并的重复记录，已自动选择逐段分析。</template>
+              </p>
               <RecognitionCoverage :recognition="job.result.agents.recognition" :format-size="size" />
               <p v-if="job.result.evidence_backup?.status === 'completed'" class="hint">
                 已备份 {{job.result.evidence_backup.records}} 条原始证据记录<span v-if="job.result.evidence_backup.verified_records">，已逐条核对</span>。
@@ -240,7 +265,7 @@ onUnmounted(() => clearTimeout(timer))
                   </template>
                 </div>
               </div>
-              <FeishuSend v-if="job.status==='completed' && !job.archived && job.result.agents.brief?.length" :key="job.id"
+              <FeishuSend v-if="job.status==='completed' && !job.archived && job.result.evidence_backup?.status === 'completed'" :key="job.id"
                 :job-id="job.id" :request="api" :settings-version="feishuSettingsVersion" />
               <details><summary>查看完整问题分析和下一步操作</summary><div class="analysis-markdown" v-html="analysisHtml"></div></details>
               <details v-if="job.result.agents.raw_analysis"><summary>查看模型原始返回</summary><pre>{{job.result.agents.raw_analysis}}</pre></details>
@@ -277,7 +302,7 @@ onUnmounted(() => clearTimeout(timer))
         <p class="hint">按分析任务的完成状态分类；成功不代表日志没有异常。删除记录不会删除原始日志。</p>
         <div v-if="visibleHistory.length && historyTab !== 'active'" class="history-actions"><label><input type="checkbox" :checked="allVisibleSelected" @change="selectVisible"> 全选当前分类</label><button class="delete-button" :disabled="!selectedHistory.length || deleting" @click="deleteHistory(selectedHistory)">删除所选（{{selectedHistory.length}}）</button></div>
         <p v-if="historyMessage" class="hint" role="status">{{historyMessage}}</p><p v-if="!visibleHistory.length" class="hint">当前分类暂无记录。</p>
-        <div v-else class="history-list"><div v-for="item in visibleHistory" :key="item.id" class="history-row"><input v-if="historyTab !== 'active'" type="checkbox" v-model="selectedHistory" :value="item.id" :aria-label="`选择 ${item.filename} ${new Date(item.created_at).toLocaleString('zh-CN')}`"><button class="history-open" @click="showHistory(item)"><span>{{item.filename}}</span><span><template v-if="item.trigger === 'scheduled'">定时巡检　·　</template>{{new Date(item.created_at).toLocaleString('zh-CN')}}　 ·　 {{item.status === 'completed' ? '已完成' : item.status === 'partial' ? '部分识别' : item.status === 'failed' ? '失败' : '进行中'}}</span></button><button v-if="historyTab !== 'active'" class="delete-button" :disabled="deleting" :aria-label="`删除 ${item.filename} ${new Date(item.created_at).toLocaleString('zh-CN')}`" @click="deleteHistory([item.id])">删除</button></div></div>
+        <div v-else class="history-list"><div v-for="item in visibleHistory" :key="item.id" class="history-row"><input v-if="historyTab !== 'active'" type="checkbox" v-model="selectedHistory" :value="item.id" :aria-label="`选择 ${item.filename} ${new Date(item.created_at).toLocaleString('zh-CN')}`"><button class="history-open" @click="showHistory(item)"><span>{{item.filename}}</span><span><template v-if="item.trigger === 'scheduled'">定时巡检　·　</template>{{new Date(item.created_at).toLocaleString('zh-CN')}}　 ·　 {{statusLabels[item.status] || '进行中'}}</span></button><button v-if="historyTab !== 'active'" class="delete-button" :disabled="deleting" :aria-label="`删除 ${item.filename} ${new Date(item.created_at).toLocaleString('zh-CN')}`" @click="deleteHistory([item.id])">删除</button></div></div>
       </section>
     </main>
     <footer>DataBot · 本地日志分析演示</footer>

@@ -6,6 +6,7 @@ import time
 from tempfile import NamedTemporaryFile
 from zipfile import ZIP_STORED, BadZipFile, ZipFile
 
+from analysis_cancel import check_cancelled
 from log_preview import records, source_identity
 
 
@@ -21,6 +22,7 @@ def verify_archive(path, temporary, manifest, metadata, byte_offset, deadline):
                 remaining = item['end_byte'] - item['start_byte']
                 with archive.open(item['file']) as copied:
                     while remaining:
+                        check_cancelled()
                         if time.monotonic() >= deadline:
                             raise RuntimeError('达到任务时间限制，证据归档校验未完成')
                         count = min(remaining, 1024 * 1024)
@@ -52,6 +54,7 @@ def backup_evidence(path, destination, findings, deadline, identity, *, source_r
             target = next(targets, None)
             with path.open('rb') as source, ZipFile(output, 'w', compression=ZIP_STORED) as archive:
                 for line, begin, end, _, raw in records(source):
+                    check_cancelled()
                     if time.monotonic() >= deadline:
                         raise RuntimeError('达到任务时间限制，证据备份未完成')
                     line_count = raw.count(b'\n') + (not raw.endswith(b'\n'))
@@ -80,6 +83,7 @@ def backup_evidence(path, destination, findings, deadline, identity, *, source_r
             output.flush()
             os.fsync(output.fileno())
         verify_archive(path, temporary, manifest, metadata, byte_offset, deadline)
+        check_cancelled()
         if source_identity(path) != identity:
             raise RuntimeError('证据校验期间源文件发生变化，备份未完成')
         if time.monotonic() >= deadline:

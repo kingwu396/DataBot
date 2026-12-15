@@ -191,17 +191,11 @@ def build_brief(report, findings, line_offset):
     return list(groups.values())[:3]
 
 
-def render_report(report, findings, complete, *, summary=False, line_offset=0, incremental=False):
+def render_report(report, findings, complete, *, line_offset=0):
     by_id = {item['id']: item for item in findings}
-    if summary:
-        coverage = '模型已处理全部摘要批次，结论基于聚合信息和代表原文。' if complete else '部分摘要批次未完成，结论仅基于已处理的摘要及代表原文。'
-    else:
-        coverage = '日志识别已完整覆盖。' if complete else '仍有日志未识别，不能判断整体正常。'
-        if incremental:
-            coverage = '本轮巡检范围已完整识别。' if complete else '本轮巡检范围仅部分识别。'
-    lines = [coverage]
+    lines = ['本轮识别批次已全部处理。' if complete else '部分识别批次未完成，以下结论仅覆盖已处理的内容。']
     if not findings:
-        return lines[0] + '\n\n已处理范围内未发现异常线索；这不代表业务一定正常。'
+        return lines[0] + '\n\n已处理范围内未发现异常线索。'
     for issue in report['issues']:
         finding = by_id[issue['finding_id']]
         cited = list(dict.fromkeys([finding['line'], *finding['lines'][:8]]))[:8]

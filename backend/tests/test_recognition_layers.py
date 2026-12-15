@@ -110,7 +110,7 @@ class RecognitionFlowTests(unittest.TestCase):
     def overconfident(config, system, user, timeout):
         if system == agents.ANALYZE_SYSTEM:
             return fixture.fake_model(config, system, user, timeout)
-        if system == agents.IDENTIFY_SYSTEM:
+        if system.startswith(agents.IDENTIFY_SYSTEM):
             refs = re.findall(r'^\[(B\d+)\] .*写出6000条', user, re.M)
         else:
             refs = [r['ref'] for r in map(json.loads, user.splitlines()[1:]) if '写出6000条' in r['sample']]
@@ -167,7 +167,7 @@ class RecognitionFlowTests(unittest.TestCase):
         seen = []
 
         def normal(config, system, user, timeout):
-            self.assertEqual(system, summary.IDENTIFY_SUMMARY)
+            self.assertTrue(system.startswith(summary.IDENTIFY_SUMMARY.splitlines()[0]))
             seen.extend(row['sample'] for row in map(json.loads, user.splitlines()[1:]))
             return '{"findings":[]}'
 

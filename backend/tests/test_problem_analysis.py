@@ -15,7 +15,7 @@ import test_alerts as fixture
 
 
 def recognize(system, user):
-    if system == summary_agents.IDENTIFY_SUMMARY:
+    if system.startswith(summary_agents.IDENTIFY_SUMMARY.splitlines()[0]):
         records = ((row['ref'], row['sample']) for row in map(json.loads, user.splitlines()[1:]))
     else:
         records = re.findall(r'^\[(B\d+)\] (.*)', user, re.M)

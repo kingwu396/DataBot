@@ -71,6 +71,19 @@ class InspectionScheduleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(main.get_inspection_schedule()['next_run_at'])
             self.assertEqual(main.get_inspection_schedule()['last_run'], run)
 
+    async def test_legacy_raw_schedule_uses_auto_after_restart(self):
+        self.log.write_text(log_line('repeat') * 300)
+        main.save_inspection_schedule(self.settings)
+        with main.connect() as db:
+            db.execute("UPDATE inspection_schedule SET mode='raw'")
+        self.clock.time.return_value = at(6, 9)
+        async with main.lifespan(main.app):
+            run = await self.wait_for_run('completed')
+            self.assertEqual(main.get_inspection_schedule()['mode'], 'auto')
+            row = main.get_analysis(run['job_id'])
+            self.assertEqual(row['result']['agents']['recognition']['mode'], 'summary')
+            self.model.assert_called_once()
+
     async def test_restart_catches_up_only_once_and_reads_new_lines(self):
         manual = main.new_job(self.log.name, incremental=True)
         main.inspect_file(manual, self.log, {**main.task_settings(), 'mode': 'raw'})

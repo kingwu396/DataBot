@@ -16,7 +16,7 @@ const lastStatus = computed(() => {
   const run = lastRun.value
   if (!run) return '暂无执行记录'
   if (run.status === 'completed') return run.no_new_data ? '暂无新增日志' : '已完成'
-  return { partial:'部分识别', failed:'失败', deleted:'结果已删除' }[run.status] || '进行中'
+  return { partial:'部分识别', failed:'失败', stopping:'正在停止', cancelled:'已停止', deleted:'结果已删除' }[run.status] || '进行中'
 })
 
 function formatTime(timestamp) {
@@ -30,8 +30,8 @@ function applyPlan(value, resetForm = false) {
   const latest = value.last_run
   plan.value = value
   if (resetForm || !draft.value) {
-    const { enabled, filename, mode, run_time } = value
-    draft.value = { enabled, filename, mode, run_time }
+    const { enabled, filename, run_time } = value
+    draft.value = { enabled, filename, run_time }
   }
   if (latest?.job_id !== previous?.job_id || latest?.status !== previous?.status) emit('run-changed')
 }
@@ -99,16 +99,9 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
               <label for="scheduled-time">每日时间（北京时间）</label>
               <input id="scheduled-time" v-model="draft.run_time" type="time" required>
             </div>
-            <div>
-              <label for="scheduled-mode">分析方式</label>
-              <select id="scheduled-mode" v-model="draft.mode">
-                <option value="summary">大日志摘要分析</option>
-                <option value="raw">逐段分析原文</option>
-              </select>
-            </div>
           </div>
           <label class="redact-choice"><input v-model="draft.enabled" type="checkbox">启用每日巡检</label>
-          <p class="hint">使用已保存的模型和脱敏设置。关掉网页后仍可运行，后端重启后会补跑一次错过的巡检。</p>
+          <p class="hint">按本轮新增内容自动选择分析方式，使用已保存的模型和脱敏设置。关掉网页后仍可运行，后端重启后会补跑一次错过的巡检。</p>
           <button class="secondary" type="submit">{{ saving ? '保存中…' : '保存巡检设置' }}</button>
         </fieldset>
         <p v-if="message" class="hint" role="status">{{ message }}</p>
@@ -132,7 +125,7 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
 .schedule-panel { margin-top: 20px; }
 .schedule-layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 24px; }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
-.schedule-fields { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.schedule-fields { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 12px; }
 input[type="time"] { width: 100%; min-height: 42px; padding: 8px 12px; border: 1px solid #ccd7e6; border-radius: 8px; color: #273950; background: #fff; font-size: 13px; }
 .schedule-status { border-left: 2px solid #dfe7f0; padding-left: 18px; overflow-wrap: anywhere; }
 dl { margin: 0; }

@@ -5,14 +5,14 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
-AnalysisMode = Literal['raw', 'summary']
+AnalysisMode = Literal['auto', 'raw', 'summary']
 TIME_ZONE = ZoneInfo('Asia/Shanghai')
 
 
 class ScheduleSettings(BaseModel):
     enabled: bool = False
     filename: str = ''
-    mode: AnalysisMode = 'summary'
+    mode: AnalysisMode = 'auto'
     run_time: str = Field(default='09:00', pattern=r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$')
 
 
@@ -52,7 +52,7 @@ def schedule_view(db, now):
                     'job_id': row['last_job_id'] if row['status'] else None,
                     'status': row['status'] or 'deleted',
                     'no_new_data': bool(row['no_new_data']), 'error': row['error']}
-    return {**ScheduleSettings(**dict(row)).model_dump(), 'timezone': TIME_ZONE.key,
+    return {**ScheduleSettings(**dict(row)).model_dump(), 'mode': 'auto', 'timezone': TIME_ZONE.key,
             'next_run_at': row['next_run_at'], 'last_run': last_run,
             'waiting_for_log': bool(row['enabled'] and row['next_run_at'] <= now and row['active_job'])}
 
@@ -63,4 +63,4 @@ def configure_schedule(db, new, previous, now):
         keep_next = previous['enabled'] and previous['run_time'] == new.run_time
         next_run = previous['next_run_at'] if keep_next else next_daily_run(new.run_time, now)
     db.execute('''UPDATE inspection_schedule SET enabled=?, filename=?, mode=?, run_time=?, next_run_at=?
-                  WHERE id=1''', (new.enabled, new.filename, new.mode, new.run_time, next_run))
+                  WHERE id=1''', (new.enabled, new.filename, 'auto', new.run_time, next_run))

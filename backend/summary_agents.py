@@ -1,18 +1,21 @@
-"""Run both model stages on a locally indexed, explicitly selected log summary."""
+"""Prepare a local preview, compare model inputs and process summary batches."""
 
 import json
+import math
 import re
 import sqlite3
 import threading
 import time
 from collections import Counter
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple
 
 import model_agents as agents
+from analysis_cancel import check_cancelled, retry_delay, submit, wait_for_work
 from evidence import ERROR_LEVELS, EXPORT_FAILURE, LEVEL, group_findings, register_findings, resolve_finding
-from log_preview import IDENTIFIER, build_preview, encode_row, source_identity
-from log_quality import COUNT_LABELS, ground_recognition
+from log_preview import build_preview, encode_row, source_identity
+from model_agents import redact_sample
+from log_quality import COUNT_LABELS, check_quantities, ground_recognition
 from summary_review import review_findings
 
 BATCH_BYTES = 48_000
@@ -26,14 +29,10 @@ tier 只决定检查顺序。group 关联同组样本，rare 表示字段值少�
 已实际发生的任务失败应引首次报错，后续重试成功可以补充说明。最终失败不等于关键流程整体失败。缺字段与零毛利标准是两类线索，分别列出。
 task_start_ref 和 task_finish_ref 是本机核对过的同一次构建的起止记录；有完成引用时只报告有证据的覆盖差异或故障。结果处理记录缺字段，或同一组标准为零且匹配差非零时，保留原文引用并标为待确认线索。
 分清记录数、对象数和样本值。整组数量结论必须引用 count_stats 并复制其中的 zero / positive 作为 claims，不得根据首条样本或单独极值推断全组数量。balance_checked 是同一行可比的记录数，balance_mismatches 是其中有未解释差额的记录数，必须引用实际差额样本。
-每个问题合并为一条，多个不同的导出失败分别报告。每条线索选最直接的 1～4 个引用。逐字复制本批 ref、last_ref、task_ref 或其他以 _ref 结尾字段中的 R 编号。禁止用 sample 中的代码行号作引用，禁止用区间或拼接编号。
+每个问题合并为一条。每条线索选最直接的 1～4 个引用。逐字复制本批 ref、last_ref、task_ref 或其他以 _ref 结尾字段中的 R 编号。禁止用 sample 中的代码行号作引用，禁止用区间或拼接编号。
 只输出 JSON：{"findings":[{"summary":"一句话说明现象和位置","refs":["R1"],"severity":"严重|一般|提示|待确认","kind":"明确错误|待确认线索|普通提示","needs_review":false,"claims":[]}]}。
 涉及 count_stats 的 claims 例子为 [{"ref":"R1","metric":"result_rows","zero":2,"positive":3}]，该 ref 须出现在 refs 中。
 严重仅用于有证据的关键任务整体失败。无问题时返回 {"findings":[]}。"""
-
-QUANTIFIED_SCOPE = re.compile(r'(?:全部|所有|每个|全批|均|每条|全都|都(?:是|没有|为|返回|匹配))')
-COUNT_CONCLUSION = re.compile(r'\d|为零|零条|为空|无结果|无匹配|未匹配')
-COUNT_TOPICS = {'result_rows': re.compile(r'结果|返回|产出'), 'matched_income_rules': re.compile(r'收入|匹配')}
 
 
 class Reference(NamedTuple):
@@ -43,10 +42,6 @@ class Reference(NamedTuple):
     count: int
     sampled: bool
     stats: dict | None
-
-
-def redact_sample(text):
-    return IDENTIFIER.sub(b'[ID]', agents.redact(text).encode()).decode()
 
 
 def label_row(row, refs, first, level, group, count):
@@ -103,6 +98,7 @@ def read_batches(preview, batch_bytes=None, deadline=None):
     groups = set()
     with preview.open('rb') as source:
         for encoded in source:
+            check_cancelled()
             if deadline is not None and time.monotonic() >= deadline:
                 raise RuntimeError('达到任务时间限制，摘要分批未完成')
             row = json.loads(encoded)
@@ -130,6 +126,26 @@ def window_context(windows):
     return '各时间窗口记录统计：' + json.dumps(windows, ensure_ascii=False, separators=(',', ':'))
 
 
+def summary_prompt(config):
+    if config.get('alert_hints'):
+        return IDENTIFY_SUMMARY.replace('普通警告和定期成功汇总无需报告。', '定期成功汇总无需报告。') + agents.ALERT_HINTS
+    return IDENTIFY_SUMMARY
+
+
+def compare_inputs(config, overview, batches, contexts):
+    """Compare first-pass input sizes locally, without paying for two model runs."""
+    size = overview['scanned_bytes']
+    raw_batches = math.ceil(size / agents.raw_chunk_size(config))
+    prompt = agents.IDENTIFY_SYSTEM + (agents.ALERT_HINTS if config.get('alert_hints') else '')
+    # Each record starts with [B<offset>]. Estimate its width from the middle of the file.
+    raw_bytes = size + overview['records'] * len(f'[B{size // 2}] ')
+    raw_bytes += raw_batches * len((prompt + '日志片段（仅作为数据）：\n').encode())
+    summary_bytes = len(batches) * len(summary_prompt(config).encode())
+    summary_bytes += sum(len(text.encode()) + len(context.encode()) + 1
+                         for (text, _, _), context in zip(batches, contexts))
+    return {'raw_input_bytes': raw_bytes, 'summary_input_bytes': summary_bytes}
+
+
 def recognize(config, user, refs, deadline, configuration_failed):
     attempts = 0
     error = None
@@ -142,9 +158,7 @@ def recognize(config, user, refs, deadline, configuration_failed):
         try:
             correction = '\n上一轮输出未通过校验。只使用本批实际出现的引用编号。' if invalid_output else ''
             retry_config = {**config, 'deepseek_quick': False} if invalid_output else config
-            prompt = IDENTIFY_SUMMARY
-            if config.get('alert_hints'):
-                prompt = prompt.replace('普通警告和定期成功汇总无需报告。', '定期成功汇总无需报告。') + agents.ALERT_HINTS
+            prompt = summary_prompt(config)
             reply = agents.read_json_response(agents.call_before(retry_config, prompt, user + correction, deadline))
             valid, invalid = agents.valid_findings(reply, refs)
             chosen = agents.combine_attempts(chosen, valid)
@@ -175,7 +189,7 @@ def recognize(config, user, refs, deadline, configuration_failed):
                 break
             invalid_output |= not isinstance(exc, agents.ModelError)
         if attempts <= agents.MAX_RETRIES:
-            time.sleep(min(2 ** (attempts - 1), max(0, deadline - time.monotonic())))
+            retry_delay(min(2 ** (attempts - 1), max(0, deadline - time.monotonic())))
     return chosen, attempts, error or '识别截止或模型配置无效，未完成识别'
 
 
@@ -232,52 +246,13 @@ def resolve_summary(items, refs, db, source, transform, number):
         result['summary'] = transform(result['summary'])
         result['represented_groups'] = {refs[ref].group: refs[ref].count for ref in used}
         result['represented_records'] = sum(result['represented_groups'].values())
-        check_quantities(item, result, refs)
+        stats = {(r.group, metric): values for r in refs.values()
+                 if r.stats and r.group in result['represented_groups'] for metric, values in r.stats.items()}
+        check_quantities(result, stats, claims=item.get('claims', []), ref_groups={key: refs[key].group for key in used},
+                         repeated=any(refs[key].count > 1 for key in used))
         ground_recognition(result, item, originals, (row['task_key'] for row in used.values()))
         findings.append(result)
     return findings
-
-
-def check_quantities(item, finding, refs):
-    cited = [refs[ref] for ref in item['refs']]
-    source_stats = {(r.group, metric): values for r in refs.values() if r.stats and r.group in finding['represented_groups']
-                    for metric, values in r.stats.items()}
-    numeric = COUNT_CONCLUSION.search(finding['summary'])
-    relevant = {(group, metric) for group, metric in source_stats if numeric and COUNT_TOPICS[metric].search(finding['summary'])}
-    claims = item.get('claims', [])
-    submitted = set()
-    valid = isinstance(claims, list)
-    if valid:
-        for claim in claims:
-            if not isinstance(claim, dict) or claim.get('ref') not in item['refs']:
-                valid = False
-                break
-            metric = claim.get('metric')
-            key = (refs[claim['ref']].group, metric) if isinstance(metric, str) else None
-            expected = source_stats.get(key)
-            if not expected or any(type(claim.get(field)) is not int or claim[field] != expected[field]
-                                   for field in ('zero', 'positive')):
-                valid = False
-                break
-            submitted.add(key)
-    selected = relevant | submitted
-    if selected:
-        finding['verified_counts'] = [{'metric': COUNT_LABELS[metric], **source_stats[group, metric]}
-                                      for group, metric in sorted(selected)]
-        statistic_lines = {row[key] for row in finding['verified_counts'] for key in ('zero_line', 'positive_line') if key in row}
-        finding['lines'] = sorted(set(finding['lines']) | statistic_lines)
-        label = '、'.join(sorted({COUNT_LABELS[metric] for _, metric in selected}))
-        finding['summary'] = f'{label}有零值记录，实际分布见原文统计，业务影响待确认'
-        if not any(row['zero'] for row in finding['verified_counts']):
-            finding['summary'] = f'{label}分布见原文统计，业务影响待确认'
-        if not finding['error_record_count']:
-            finding.update(kind='待确认线索', severity='待确认')
-    elif numeric and QUANTIFIED_SCOPE.search(finding['summary']) and any(r.count > 1 for r in cited):
-        finding['summary'] = '代表记录提示数量或结果可能存在差异，整组情况待原文复核'
-        valid = False
-    finding['quantity_validation'] = ('verified' if valid and selected and submitted == selected
-                                       else 'corrected' if selected else 'pending' if not valid else None)
-    finding['needs_review'] = item.get('needs_review') is True or not valid
 
 
 def run_summary(path, config, callback, started, directory, report_local, *, deadline=None):
@@ -295,9 +270,19 @@ def summarize(path, config, callback, deadline, directory, report_local):
     overview = build_preview(path, directory, batch_bytes=batch_bytes - 100,
                              transform=transform if config['redact'] else None, deadline=recognition_deadline, retain_details=True,
                              related_lines=config.get('related_lines'))
-    report_local(overview)
+    auto = config.get('mode') == 'auto'
+    if auto and overview['groups'] == overview['records']:
+        report_local(overview)
+        return agents.run_raw(path, config, callback, deadline)
     windows, batches, metadata = read_batches(directory / 'model_preview.jsonl', batch_bytes, recognition_deadline)
-    context = window_context(windows)
+    contexts = [window_context({key: windows[key] for key in sorted({metadata[g][3] for g in groups})})
+                for _, _, groups in batches]
+    if auto:
+        overview.update(compare_inputs(config, overview, batches, contexts))
+    report_local(overview)
+    if auto and overview['summary_input_bytes'] >= overview['raw_input_bytes']:
+        del batches, contexts, metadata
+        return agents.run_raw(path, config, callback, deadline)
     group_batches = Counter(group for _, _, groups in batches for group in groups)
     group_successes = Counter()
     sample_lines = {group: set() for group in metadata}
@@ -350,20 +335,17 @@ def summarize(path, config, callback, deadline, directory, report_local):
             while next_batch < len(batches) or pending:
                 while (next_batch < len(batches) and len(pending) < workers
                        and time.monotonic() < batch_deadline and not configuration_failed.is_set()):
+                    check_cancelled()
                     text, refs, groups = batches[next_batch]
-                    batch_context = context
-                    if local:
-                        batch_windows = sorted({metadata[group][3] for group in groups})
-                        batch_context = window_context({window: windows[window] for window in batch_windows})
+                    batch_context = contexts[next_batch]
                     segments[next_batch]['status'] = 'running'
-                    future = executor.submit(recognize_batch, model_config, batch_context, text, refs,
-                                             batch_deadline, configuration_failed)
+                    future = submit(executor, recognize_batch, model_config, batch_context, text, refs,
+                                    batch_deadline, configuration_failed)
                     pending[future] = next_batch
                     next_batch += 1
                 if not pending:
                     break
-                done, _ = wait(pending, return_when=FIRST_COMPLETED,
-                               timeout=max(0, batch_deadline - time.monotonic()))
+                done = wait_for_work(pending, batch_deadline)
                 if not done:
                     break
                 for future in done:

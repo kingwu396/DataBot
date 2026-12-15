@@ -9,9 +9,11 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from functools import wraps
 from hmac import compare_digest
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Event, Lock
 from typing import Annotated
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
@@ -19,6 +21,7 @@ from zipfile import BadZipFile, ZipFile
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
+from analysis_cancel import AnalysisCancelled, check_cancelled, stop_event
 import alerts
 import daily_backup
 import feishu
@@ -30,9 +33,9 @@ from inspection_schedule import (AnalysisMode, ScheduleSettings, configure_sched
                                  next_daily_run, read_schedule, schedule_view)
 from log_preview import source_identity
 from log_quality import BusinessObservations
-from model_agents import TOTAL_SECONDS, call_model, list_models, run_agents, validate_base_url
+from model_agents import TOTAL_SECONDS, call_model, list_models, redact_sample, run_agents, validate_base_url
 from model_credentials import key_for_url, migrate_key, store_key
-from summary_agents import redact_sample, run_summary
+from summary_agents import run_summary
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = ROOT / "predict"
@@ -46,6 +49,10 @@ TRACEBACK = re.compile(r"Traceback \(most recent call last\):")
 EXCEPTION = re.compile(r"\b([A-Za-z_][\w.]*(?:Error|Exception))\b")
 LOGGER = logging.getLogger(__name__)
 SCHEDULE_POLL_SECONDS = 1
+ACTIVE_ANALYSIS = ('pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up')
+CANCELLED_MESSAGE = '用户停止了分析'
+analysis_events = {}
+analysis_events_lock = Lock()
 
 def connect():
     connection = sqlite3.connect(DB_PATH, timeout=10)
@@ -83,6 +90,8 @@ async def lifespan(_app):
             except (TypeError, ValueError, AttributeError):
                 pass
         db.execute("UPDATE analyses SET status='failed', error='服务重启，任务未完成' WHERE status IN ('pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up')")
+        for row in db.execute("SELECT id, elapsed, result FROM analyses WHERE status='stopping'").fetchall():
+            complete_analysis(db, row['id'], 'cancelled', row['elapsed'], row['result'])
         db.execute('UPDATE inspection_checkpoints SET active_job=NULL WHERE active_job IS NOT NULL')
     profile = load_settings()['profiles']['openai']
     if profile['model'] and profile['base_url']:
@@ -106,7 +115,47 @@ app = FastAPI(title="DataBot 本地日志分析 Demo", lifespan=lifespan)
 
 def update(job_id, **fields):
     with connect() as db:
-        db.execute(f"UPDATE analyses SET {', '.join(f'{key} = ?' for key in fields)} WHERE id = ?", (*fields.values(), job_id))
+        db.execute(f"""UPDATE analyses SET {', '.join(f'{key} = ?' for key in fields)}
+                       WHERE id=? AND status NOT IN ('stopping', 'cancelled')""", (*fields.values(), job_id))
+
+
+def complete_analysis(db, job_id, status, elapsed, result, error=None):
+    row = db.execute('SELECT status FROM analyses WHERE id=?', (job_id,)).fetchone()
+    if row['status'] == 'stopping' or status == 'cancelled':
+        status, error = 'cancelled', CANCELLED_MESSAGE
+        saved = json.loads(result) if result else {}
+        saved['agent_stage'] = 'cancelled'
+        for segment in (saved.get('recognition_progress') or {}).get('segments', []):
+            if segment.get('status') == 'running':
+                segment.update(status='interrupted', error=error)
+            elif segment.get('status') == 'pending':
+                segment.update(status='unprocessed', error=error)
+        result = json.dumps(saved, ensure_ascii=False)
+    db.execute('UPDATE analyses SET status=?, elapsed=?, result=?, error=? WHERE id=?',
+               (status, elapsed, result, error, job_id))
+    return status
+
+
+def track_analysis(worker):
+    @wraps(worker)
+    def run(job_id, *args, **kwargs):
+        if stop_event.get() is not None:
+            return worker(job_id, *args, **kwargs)
+        event = Event()
+        with analysis_events_lock:
+            analysis_events[job_id] = event
+        token = stop_event.set(event)
+        try:
+            with connect() as db:
+                row = db.execute('SELECT status FROM analyses WHERE id=?', (job_id,)).fetchone()
+            if row['status'] == 'stopping':
+                event.set()
+            return worker(job_id, *args, **kwargs)
+        finally:
+            stop_event.reset(token)
+            with analysis_events_lock:
+                analysis_events.pop(job_id, None)
+    return run
 
 
 def scan_log(path, deadline=None, observations=None):
@@ -143,8 +192,10 @@ def scan_log(path, deadline=None, observations=None):
     record_line = 1
     with path.open("r", encoding="utf-8", errors="replace") as source:
         for line_no, line in enumerate(source, 1):
-            if deadline is not None and line_no % 4096 == 0 and time.monotonic() >= deadline:
-                raise RuntimeError('达到任务时间限制，规则扫描未完成')
+            if line_no % 4096 == 0:
+                check_cancelled()
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise RuntimeError('达到任务时间限制，规则扫描未完成')
             if observations is not None:
                 observations.read(line_no, line)
             if LOG_START.match(line) and record:
@@ -170,6 +221,7 @@ class Inspection:
     started: float
 
 
+@track_analysis
 def process(job_id, path, delete_after, config, inspection=None):
     start = inspection.started if inspection else time.monotonic()
     deadline = start + TOTAL_SECONDS
@@ -191,14 +243,19 @@ def process(job_id, path, delete_after, config, inspection=None):
                               notify=(status == 'completed' and result['evidence_backup']['status'] == 'completed'
                                       and bool(result['agents']['recognition']['findings'])))
         else:
-            update(job_id, status=status, elapsed=elapsed, result=result_json(), error=error)
+            with connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                complete_analysis(db, job_id, status, elapsed, result_json(), error)
 
     try:
+        check_cancelled()
         update(job_id, status="running")
         identity = source_identity(path)
         observations = BusinessObservations()
         result = scan_log(path, deadline, observations)
-        config = {**config, 'business_findings': observations.findings(redact_sample if config['redact'] else str),
+        check_cancelled()
+        config = {**config, 'alert_hints': (DATA_DIR / 'feishu_webhook.json').is_file(),
+                  'business_findings': observations.findings(redact_sample if config['redact'] else str),
                   'related_lines': observations.related_lines()}
         result['scan_elapsed'] = round(time.monotonic() - start, 2)
         result['note'] = '规则扫描仅作辅助；两个 Agent 的分析状态见下方。'
@@ -207,6 +264,7 @@ def process(job_id, path, delete_after, config, inspection=None):
         def report(stage, details):
             result['agent_stage'] = stage
             result['recognition_progress'] = details
+            check_cancelled()
             update(job_id, status=stage, elapsed=round(time.monotonic() - start, 2), result=result_json())
 
         def report_local(overview):
@@ -214,11 +272,15 @@ def process(job_id, path, delete_after, config, inspection=None):
 
         if window:
             config = {**config, 'source_first_line': window.first_line}
-            with connect() as db:
-                config['alert_hints'] = bool(alerts.settings(db)['enabled'])
-        if config.get('mode') == 'summary':
+        mode = config.get('mode', 'auto')
+        result['automatic_selection'] = mode == 'auto'
+        if mode == 'auto' and result['counts']['records'] <= 5:
+            # Small groups keep all records in the preview, so indexing cannot save input.
+            mode = 'raw'
+        if mode in ('summary', 'auto'):
             with TemporaryDirectory(dir=DATA_DIR, prefix='summary_') as directory:
-                agents = run_summary(path, config, report, start, Path(directory) / 'index', report_local, deadline=deadline)
+                agents = run_summary(path, {**config, 'mode': mode}, report, start,
+                                     Path(directory) / 'index', report_local, deadline=deadline)
         else:
             agents = run_agents(path, config, report, start, deadline=deadline)
         result['agents'] = agents
@@ -248,8 +310,12 @@ def process(job_id, path, delete_after, config, inspection=None):
         if time.monotonic() >= deadline:
             raise RuntimeError('达到 10 分钟时间限制，分析任务未按时完成')
         result['agent_stage'] = 'completed' if agents['recognition']['complete'] else 'partial'
+        if agents['recognition']['complete']:
+            result['completed_at'] = time.time()
         status = 'completed' if agents['recognition']['complete'] else 'partial'
         finish(status)
+    except AnalysisCancelled:
+        finish('cancelled')
     except Exception as exc:
         if isinstance(exc, RuntimeError):
             message = str(exc)
@@ -291,25 +357,25 @@ def finish_inspection(job_id, filename, status, elapsed, result, error=None, *, 
     # Completion and checkpoint advancement are committed in the same transaction.
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
-        if checkpoint is None:
-            reserved = db.execute('UPDATE inspection_checkpoints SET active_job=NULL WHERE filename=? AND active_job=?',
-                                  (filename, job_id))
-        else:
-            reserved = db.execute('UPDATE inspection_checkpoints SET state=?, active_job=NULL WHERE filename=? AND active_job=?',
-                                  (json.dumps({'checkpoint': checkpoint}), filename, job_id))
-        if not reserved.rowcount:
+        if not db.execute('SELECT 1 FROM inspection_checkpoints WHERE filename=? AND active_job=?',
+                          (filename, job_id)).fetchone():
             return
-        db.execute('UPDATE analyses SET status=?, elapsed=?, result=?, error=? WHERE id=?',
-                   (status, elapsed, result, error, job_id))
+        status = complete_analysis(db, job_id, status, elapsed, result, error)
+        if checkpoint is not None and status == 'completed':
+            db.execute('UPDATE inspection_checkpoints SET state=? WHERE filename=?',
+                       (json.dumps({'checkpoint': checkpoint}), filename))
+        db.execute('UPDATE inspection_checkpoints SET active_job=NULL WHERE filename=?', (filename,))
         if status == 'completed' and notify:
             alerts.enqueue_inspection(db, job_id, time.time())
 
 
+@track_analysis
 def inspect_file(job_id, path, config):
     started = time.monotonic()
     deadline = started + TOTAL_SECONDS
     result = {}
     try:
+        check_cancelled()
         with connect() as db:
             row = db.execute('SELECT state FROM inspection_checkpoints WHERE filename=? AND active_job=?',
                              (path.name, job_id)).fetchone()
@@ -338,6 +404,9 @@ def inspect_file(job_id, path, config):
                     raise RuntimeError('巡检任务已中断')
                 db.execute('UPDATE analyses SET result=? WHERE id=?', (json.dumps(result, ensure_ascii=False), job_id))
             process(job_id, local_path, False, config, Inspection(path, selected, started))
+    except AnalysisCancelled:
+        finish_inspection(job_id, path.name, 'cancelled', round(time.monotonic() - started, 2),
+                          json.dumps(result, ensure_ascii=False))
     except Exception as exc:
         message = str(exc) if isinstance(exc, RuntimeError) else f'增量巡检失败：{type(exc).__name__}'
         finish_inspection(job_id, path.name, 'failed', round(time.monotonic() - started, 2),
@@ -346,7 +415,7 @@ def inspect_file(job_id, path, config):
 
 class AnalyzeRequest(BaseModel):
     filename: str
-    mode: AnalysisMode = 'raw'
+    mode: AnalysisMode = 'auto'
     incremental: bool = False
 
 
@@ -533,7 +602,7 @@ def claim_due_inspection(now):
         error, work = None, None
         try:
             path = log_path(filename)
-            config = {**task_settings(), 'mode': schedule['mode']}
+            config = {**task_settings(), 'mode': 'auto'}
         except HTTPException as exc:
             error = exc.detail
         except OSError:
@@ -633,7 +702,7 @@ async def analyze(request: AnalyzeRequest):
 
 
 @app.post("/api/upload", status_code=202)
-async def upload(file: UploadFile = File(...), mode: Annotated[AnalysisMode, Form()] = 'raw'):
+async def upload(file: UploadFile = File(...), mode: Annotated[AnalysisMode, Form()] = 'auto'):
     config = {**task_settings(), 'mode': mode}
     name = Path(file.filename or "").name
     if not name.lower().endswith((".log", ".txt")):
@@ -682,7 +751,7 @@ def delete_analyses(request: DeleteAnalysesRequest):
         rows = db.execute(f'SELECT status FROM analyses WHERE archived=0 AND id IN ({placeholders})', ids).fetchall()
         if len(rows) != len(ids):
             raise HTTPException(404, '部分记录已移出历史或不存在，请刷新后重试')
-        if any(row['status'] not in ('completed', 'partial', 'failed') for row in rows):
+        if any(row['status'] not in ('completed', 'partial', 'failed', 'cancelled') for row in rows):
             raise HTTPException(409, '分析进行中，无法删除该记录')
         if db.execute(f"SELECT 1 FROM feishu_deliveries WHERE analysis_id IN ({placeholders}) AND status='sending'", ids).fetchone():
             raise HTTPException(409, '飞书发送进行中，完成后可删除分析记录')
@@ -691,7 +760,7 @@ def delete_analyses(request: DeleteAnalysesRequest):
         archived = db.execute(f'''UPDATE analyses SET archived=1 WHERE id IN ({placeholders}) AND (
             id IN (SELECT analysis_id FROM alert_inputs)
             OR id IN (SELECT analysis_id FROM alert_cases)
-            OR id IN (SELECT analysis_id FROM feishu_deliveries WHERE status IN ('sent', 'unknown'))
+            OR id IN (SELECT analysis_id FROM feishu_deliveries WHERE status IN ('sent', 'partial', 'unknown'))
             OR EXISTS (SELECT 1 FROM alert_deliveries
                        WHERE status <> 'cancelled' AND instr(text, '?analysis=' || analyses.id || '&finding=') > 0)
             )''', ids).rowcount
@@ -706,6 +775,25 @@ def get_analysis(job_id: str):
     if not row:
         raise HTTPException(404, "分析任务不存在")
     return serialize(row)
+
+
+@app.post('/api/analyses/{job_id}/stop')
+def stop_analysis(job_id: str):
+    with connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT status FROM analyses WHERE id=?', (job_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, '分析任务不存在')
+        status = row['status']
+        if status in ACTIVE_ANALYSIS:
+            status = 'stopping'
+            db.execute("UPDATE analyses SET status='stopping' WHERE id=?", (job_id,))
+    if status == 'stopping':
+        with analysis_events_lock:
+            event = analysis_events.get(job_id)
+            if event is not None:
+                event.set()
+    return {'status': status}
 
 
 @app.get('/api/analyses/{job_id}/evidence')
@@ -784,7 +872,8 @@ def prepare_feishu_preview(job_id, request):
         raise HTTPException(409, '该结果已归档，可从原链接查看')
     settings = feishu_settings_operation(feishu_profiles.eligible_profile, request.profile_id)
     try:
-        return settings, feishu.preview(row, settings, request.redact)
+        messages = alerts.manual_messages(row, settings['project'], request.redact, DATA_DIR / 'evidence')
+        return settings, feishu.preview(job_id, settings, request.redact, messages)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
 
@@ -812,10 +901,23 @@ def send_feishu(job_id: str, request: feishu.SendRequest):
         delivery_id = feishu.reserve(db, job_id, settings['group'], request.redact)
     if not delivery_id:
         raise HTTPException(409, '该记录已移除或正在发送，请刷新后重试')
-    status, error = feishu.deliver(settings, preview['text'])
+    sent = 0
+    total = len(preview['messages'])
+    for message in preview['messages']:
+        if sent:
+            # Pace a burst of manual messages to the same Feishu bot.
+            time.sleep(1)
+        status, error = feishu.deliver(settings, message)
+        if status != 'sent':
+            if total > 1:
+                error = f'已发送 {sent}/{total} 条。第 {sent + 1} 条：{error}。后续消息未发送。'
+            if sent and status == 'failed':
+                status = 'partial'
+            break
+        sent += 1
     with connect() as db:
         db.execute('UPDATE feishu_deliveries SET status=?, error=? WHERE id=?', (status, error, delivery_id))
-    return {'id': delivery_id, 'status': status, 'error': error}
+    return {'id': delivery_id, 'status': status, 'error': error, 'sent': sent, 'total': total}
 
 
 class RecoveryRequest(BaseModel):

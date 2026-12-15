@@ -11,8 +11,9 @@ from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
 
+from analysis_cancel import check_cancelled
 from evidence import ERROR_LEVELS, LEVEL
-from log_quality import PricingContext, balance_fact, count_fact, task_key, task_position
+from log_quality import COUNT_LABELS, PricingContext, balance_fact, check_quantities, count_fact, task_key, task_position
 
 TIMESTAMP = re.compile(rb'^\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[,.]\d+)?')
 NUMERIC = re.compile(rb'(?<![A-Za-z0-9_])[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![A-Za-z0-9_])')
@@ -180,6 +181,8 @@ def records(source):
     stamp = None
     buffer = bytearray()
     for line_number, line in enumerate(source, 1):
+        if line_number % 4096 == 0:
+            check_cancelled()
         next_stamp = TIMESTAMP.match(line)
         if next_stamp:
             if buffer:
@@ -243,6 +246,49 @@ def prepare_record(stamp, raw, window_minutes, identifiers=None):
     return (window, level, as_text(header.group() + template)), text, values
 
 
+def add_count(counts, metric, amount, line):
+    stats = counts.setdefault(metric, {'zero': 0, 'positive': 0})
+    bucket = 'positive' if amount else 'zero'
+    stats[bucket] += 1
+    stats.setdefault(f'{bucket}_line', line)
+
+
+class RawCounts:
+    """Collect per-window counts across raw chunks before checking model claims."""
+
+    def __init__(self):
+        self.groups = {}
+        self.by_line = {}
+
+    def observe(self, references):
+        for row in references.values():
+            text = row['text']
+            if not row['is_header'] or ('计算完成' not in text and '最终匹配到' not in text):
+                continue
+            fact = count_fact(text)
+            if fact:
+                raw = text.encode()
+                key, _, _ = prepare_record(TIMESTAMP.match(raw).group(), raw, 10)
+                group, stats = self.groups.setdefault((key, task_key(text)), (row['line'], {}))
+                add_count(stats, *fact, row['line'])
+                self.by_line[row['line']] = (group, stats)
+
+    def validate(self, segments):
+        for segment in segments:
+            for finding in segment['findings']:
+                stats = {}
+                for line in finding['lines']:
+                    if line in self.by_line:
+                        group, counts = self.by_line[line]
+                        for metric, values in counts.items():
+                            stats[group, metric] = values
+                if stats:
+                    check_quantities(finding, stats)
+        return [{'metric': COUNT_LABELS[metric], 'source_line': first, **values}
+                for first, counts in self.groups.values() for metric, values in counts.items()
+                if values['zero'] + values['positive'] > 5]
+
+
 def encode_row(row):
     return (json.dumps(row, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
 
@@ -283,6 +329,7 @@ def write_payload(path, groups, levels_by_window, batch_bytes, transform, deadli
     group_rows = chain.from_iterable(chain((group.model_row(),), group.detail_rows(read_original)) for group in ordered)
     with path.open('wb') as destination:
         for row in chain(rows, group_rows):
+            check_cancelled()
             if deadline is not None and time.monotonic() >= deadline:
                 raise RuntimeError('达到任务时间限制，摘要生成未完成')
             if row.get('numeric_ranges') and numeric_source_safe is not None:
@@ -369,11 +416,7 @@ def build_preview(path, output_dir, *, window_minutes=10, batch_bytes=48_000, tr
                     group.details.clear()
                 count = count_fact(sample) if '计算完成' in sample or '最终匹配到' in sample else None
                 if count:
-                    name, amount = count
-                    stats = group.counts.setdefault(name, {'zero': 0, 'positive': 0})
-                    key_name = 'positive' if amount else 'zero'
-                    stats[key_name] += 1
-                    stats.setdefault(f'{key_name}_line', line)
+                    add_count(group.counts, *count, line)
                 balance = balance_fact(sample)
                 if balance:
                     group.observe_balance(line, balance)

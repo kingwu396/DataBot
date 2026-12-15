@@ -7,13 +7,13 @@ defineProps({
 
 <template>
   <p v-if="recognition.mode === 'summary'" class="hint">
-    本地扫描 {{formatSize(recognition.local_scanned_bytes)}} ·
+    摘要分析 · 本地扫描 {{formatSize(recognition.local_scanned_bytes)}} ·
     模型已处理 {{recognition.processed_batches}} / {{recognition.total_batches}} 批摘要。
     已处理的摘要涉及 {{recognition.summarized_records.toLocaleString()}} / {{recognition.total_records.toLocaleString()}} 条记录，
     其中 {{recognition.representative_records.toLocaleString()}} 条提供了代表原文。
   </p>
   <p v-else class="hint">
-    模型原文覆盖 {{formatSize(recognition.processed_bytes)}} / {{formatSize(recognition.total_bytes)}}，
+    逐段分析 · 模型原文覆盖 {{formatSize(recognition.processed_bytes)}} / {{formatSize(recognition.total_bytes)}}，
     共 {{recognition.chunks}} 个片段。
   </p>
   <p v-if="recognition.tier_groups" class="hint">

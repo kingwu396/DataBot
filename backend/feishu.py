@@ -18,6 +18,7 @@ from model_agents import RejectRedirect, redact
 WEBHOOK = re.compile(r'https://open\.feishu\.cn/open-apis/bot/v2/hook/[A-Za-z0-9_-]{12,128}')
 LOG_TIME = re.compile(r'^\s*(\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[,.]\d{1,6})?)', re.M)
 ERRORS = {
+    11232: '飞书机器人限流，请核对已收到的消息，稍后再发送',
     19001: 'Webhook 无效，请检查机器人地址',
     19021: '签名校验失败，请检查签名密钥和本机时间',
     19022: '本机出口 IP 未获机器人授权',
@@ -54,39 +55,10 @@ def plain_field(value, limit, should_redact):
     return value.replace('<', '＜').replace('>', '＞')[:limit]
 
 
-def message_text(row, project, should_redact):
-    if row['status'] != 'completed':
-        raise ValueError('请选择已完成的分析结果')
-
-    agents = (row['result'] or {}).get('agents') or {}
-    by_id = {item.get('id'): item for item in agents.get('recognition', {}).get('findings', [])}
-    lines = ['DataBot 日志巡检', f'项目：{plain_field(project, 80, should_redact)}']
-    for item in agents.get('brief', [])[:3]:
-        reference = item.get('id', '')
-        finding = by_id.get(reference)
-        if not re.fullmatch(r'F[0-9]+', reference) or not finding or not finding.get('evidence_verified'):
-            continue
-        matched = LOG_TIME.search(finding.get('evidence', ''))
-        timestamp = matched[1] if matched else '原文未提供可核对时间'
-        cited = dict.fromkeys([finding.get('line'), *finding.get('lines', [])[:5]])
-        locations = '、'.join([str(number) for number in cited if type(number) is int][:5])
-        urgent = '【严重】' if finding.get('severity') == '严重' and finding.get('kind') == '明确错误' else ''
-        evidence = f"{row['id'][:12]}/{reference}" + (f'（原文第 {locations} 行）' if locations else '')
-        lines += ['', f'异常时间：{timestamp}', f"问题：{urgent}{plain_field(item.get('summary', ''), 240, should_redact)}",
-                  f"排查建议：{plain_field(item.get('next_step', ''), 160, should_redact)}", f'证据编号：{evidence}']
-        link = result_link(row['id'], reference)
-        if link:
-            lines.append(f'查看巡检结果：{link}')
-    if len(lines) == 2:
-        raise ValueError('这条结果没有带证据的排查建议可发送')
-    return '\n'.join(lines)
-
-
-def preview(row, settings, should_redact):
-    text = message_text(row, settings['project'], should_redact)
-    # Tie the preview to both the exact text and the private destination snapshot.
-    fingerprint = json.dumps([row['id'], settings, should_redact, text], sort_keys=True).encode()
-    return {'text': text, 'group': settings['group'], 'configured': bool(settings['webhook']), 'profile_id': settings['id'],
+def preview(job_id, settings, should_redact, messages):
+    # Tie the preview to every message and the private destination snapshot.
+    fingerprint = json.dumps([job_id, settings, should_redact, messages], sort_keys=True).encode()
+    return {'messages': messages, 'group': settings['group'], 'configured': bool(settings['webhook']), 'profile_id': settings['id'],
             'preview_id': hashlib.sha256(fingerprint).hexdigest()}
 
 

@@ -144,7 +144,7 @@ class Model:
 
 async def upload(content, mode):
     file = main.UploadFile(file=io.BytesIO(content), filename='case.log')
-    job = await main.upload(file, mode)
+    job = await main.upload(file) if mode == 'auto' else await main.upload(file, mode)
     async with asyncio.timeout(10):
         while True:
             row = main.get_analysis(job['id'])
@@ -185,6 +185,8 @@ def run(case, mode):
             stack.enter_context(patch.object(summary_agents, 'MAX_BATCH_REFS', 40))
         if case.fault == 'review':
             stack.enter_context(patch.object(summary_agents, 'MAX_BATCH_REFS', 1))
+            stack.enter_context(patch.object(model_agents, 'CHUNK_BYTES',
+                                             max(len(record.encode()) for record in case.records) + 1))
         if case.fault == 'archive':
             stack.enter_context(patch('evidence_backup.os.replace', side_effect=PermissionError))
         start = time.perf_counter()
@@ -203,10 +205,10 @@ def run(case, mode):
         sandbox.tick()
         alerts = main.get_alerts()
         files = evidence(job, content)
-        agents = job['result'].get('agents') or {}
         preview = ''
-        if job['status'] == 'completed' and agents.get('brief'):
-            preview = main.preview_feishu(job['id'], feishu.PreviewRequest(profile_id=sandbox.profile['id']))['text']
+        if job['status'] == 'completed' and main.alerts.candidates(job['result'], True):
+            preview = '\n'.join(main.preview_feishu(
+                job['id'], feishu.PreviewRequest(profile_id=sandbox.profile['id']))['messages'])
         return evaluate(case, mode, model, job, checkpoint, queued, alerts, files, preview, elapsed)
 
 
@@ -273,7 +275,8 @@ def evaluate(case, mode, model, job, checkpoint, queued, alerts, files, preview,
             if expected == '待确认':
                 check(not alert, 'unexpected-alert')
             if expected == '严重' and not case.name.startswith('T02'):
-                check(brief[:1] == [key] and f'/{key}（' in preview, 'brief')
+                check(brief[:1] == [key] and preview.startswith('DataBot 严重告警')
+                      and f'/{key}\n' in preview, 'brief')
         check(line in files, 'zip')
         trace.append(dict(line=line, expected=expected, model=returned.get(line, {}).get('severity'),
                           segment=line in segment_lines,
@@ -283,7 +286,7 @@ def evaluate(case, mode, model, job, checkpoint, queued, alerts, files, preview,
                 batches=len(segments), returned=sum(map(len, model.responses)), kept=len(raw),
                 grouped=len(groups), analyzed=len(analyzed), omitted=recognition.get('omitted_findings', 0),
                 zip=len(set(files.values())), alerts=len(cases), sent=len(sent), brief=brief,
-                preview=re.findall(r'/(F\d+)（', preview), problems=dict(Counter(problems)),
+                preview=re.findall(r'/(F\d+)\n', preview), problems=dict(Counter(problems)),
                 checkpoint='checkpoint' in checkpoint, pending='pending' in checkpoint,
                 queued=queued, stage=job['result'].get('failure_stage'), splits=model.splits,
                 trace=trace, reviewed=model.reviewed,
@@ -292,9 +295,7 @@ def evaluate(case, mode, model, job, checkpoint, queued, alerts, files, preview,
 
 def matrix():
     for case in cases():
-        for mode in ('raw', 'summary'):
-            if mode == 'raw' and case.fault in ('split', 'review'):
-                continue  # recursive recovery and task lookups belong to summary mode
+        for mode in ('raw', 'summary', 'auto'):
             yield run(case, mode)
 
 

@@ -122,6 +122,7 @@ class AlertTests(unittest.TestCase):
         self.restart()
         self.tick(1)
         self.assertIn('本窗口新增引用 3 条', self.sent_text())
+        self.assertIn('证据原文行号：3\n引用 ERROR：1 条', self.sent_text())
         self.tick()
         self.assertEqual(self.network.call_count, 1)
         self.inspect(log('同步失败 request_id=third'))
@@ -131,6 +132,70 @@ class AlertTests(unittest.TestCase):
         self.assertIn('本窗口新增引用 1 条', self.sent_text())
         self.assertEqual(self.network.call_count, 2)
         self.assertEqual(main.get_alerts()['cases'][0]['occurrences'], 4)
+
+    def test_manual_preview_matches_auto_template_and_includes_all_alerts(self):
+        self.configure()
+        row = self.inspect(
+            log('关键同步任务整体失败', 'CRITICAL'),
+            *(log(f'同步失败 {n}', location=100+n) for n in range(4)),
+            log('同一条同步失败记录', location=201),
+            log('同一条同步失败记录', location=201),
+            log('缓存即将到期', 'WARNING'),
+            log('待核对输入条数'),
+        )
+        self.assertEqual(row['status'], 'completed', row['error'])
+        preview = main.preview_feishu(row['id'], feishu.PreviewRequest())
+        messages = preview['messages']
+        self.network.assert_not_called()
+        self.assertEqual(len(messages), 7)
+        self.assertTrue(messages[0].startswith('DataBot 严重告警'))
+        self.assertIn('异常类型：明确错误\n证据原文行号：1\n引用 ERROR：0 条', messages[0])
+        self.assertTrue(messages[-1].startswith('DataBot 每日提示摘要'))
+        repeat, = [text for text in messages if '本窗口新增引用 2 条' in text]
+        self.assertIn('异常类型：明确错误\n证据原文行号：6、7\n引用 ERROR：2 条', repeat)
+        self.assertEqual(sum('本窗口新增引用 2 条' in text for text in messages), 1)
+        self.assertFalse(any('待核对输入条数' in text for text in messages))
+        with patch.object(feishu, 'deliver', return_value=('sent', None)) as network, patch.object(main.time, 'sleep'):
+            receipt = main.send_feishu(row['id'], feishu.SendRequest(preview_id=preview['preview_id']))
+        self.assertEqual(receipt['sent'], 7)
+        self.assertEqual([call.args[1] for call in network.call_args_list], messages)
+        self.assertEqual(main.get_alerts()['cases'], [])
+        self.tick()
+        self.assertEqual(self.sent_text(), messages[0])
+        self.tick(3600)
+        for _ in range(5):
+            self.tick()
+        delivered = [json.loads(call.args[0].data)['content']['text'] for call in self.network.call_args_list]
+        self.assertCountEqual(delivered, messages)
+
+    def test_error_count_deduplicates_stack_lines(self):
+        self.configure()
+
+        def model(config, system, user, timeout):
+            if system.startswith(model_agents.IDENTIFY_SYSTEM):
+                refs = re.findall(r'\[(B\d+)\]', user)
+                return json.dumps({'findings': [{'refs': refs, 'summary': '任务失败',
+                                                'severity': '一般', 'kind': '明确错误'}]})
+            return fake_model(config, system, user, timeout)
+
+        with patch.object(model_agents, 'call_model', side_effect=model):
+            row = self.inspect(log('任务失败') + 'Traceback (most recent call last):\nValueError: 无效输入\n')
+        message, = main.preview_feishu(row['id'], feishu.PreviewRequest())['messages']
+        self.assertIn('证据原文行号：1、2、3\n引用 ERROR：1 条', message)
+        self.tick(3600)
+        self.assertEqual(self.sent_text(), message)
+
+    def test_manual_preview_keeps_all_hints_when_auto_alerts_are_disabled(self):
+        self.log.write_text(''.join(log(f'缓存偏低 {n}', 'WARNING', location=20+n) for n in range(9)))
+        job = main.new_job(self.log.name)
+        main.process(job, self.log, False, CONFIG)
+        self.assertFalse(main.get_alerts()['enabled'])
+        first, second = main.preview_feishu(job, feishu.PreviewRequest())['messages']
+        self.assertIn('8 类提示', first)
+        self.assertIn('1 类提示', second)
+        for n in range(9):
+            self.assertIn(f'缓存偏低 {n}', first + second)
+        self.network.assert_not_called()
 
     def test_upgrade_recover_and_reopen(self):
         self.configure()
@@ -194,6 +259,7 @@ class AlertTests(unittest.TestCase):
         self.assertEqual([case['evidence_id'] for case in cases], ['F1'])
         self.tick(3600)
         self.assertIn('详情导出失败', self.sent_text())
+        self.assertIn('异常类型：明确错误\n证据原文行号：1、2\n引用 ERROR：0 条', self.sent_text())
 
     def test_digest_uses_beijing_time_and_only_new_supported_hints(self):
         self.configure()
