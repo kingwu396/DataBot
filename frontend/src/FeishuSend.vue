@@ -65,20 +65,20 @@ watch(redact, changePreview)
 watch(() => props.settingsVersion, () => { if (opened.value) loadDestinations() })
 
 async function send() {
-  if (!preview.value?.configured || preparing.value || loadingProfiles.value || sending.value) return
+  if (!preview.value?.configured || !preview.value.messages.length || preparing.value || loadingProfiles.value || sending.value) return
   if (!window.confirm(`立即发送预览中的 ${preview.value.messages.length} 条消息到「${preview.value.group}」？`)) return
   sending.value = true; message.value = ''; error.value = ''
   try {
     const result = await post('send', {redact:redact.value, profile_id:preview.value.profile_id, preview_id:preview.value.preview_id})
     if (result.status === 'sent') message.value = `飞书已接收 ${result.sent} 条消息。`
-    else error.value = result.error || '送达状态未确认，请先检查飞书群。'
+    else error.value = result.error || '送达状态未确认，请先检查飞书会话。'
   } catch (exc) { error.value = exc.message }
   finally { sending.value = false; await reloadHistory() }
 }
 </script>
 
 <template>
-  <details class="feishu-send result-details" @toggle="toggle">
+  <details open class="feishu-send result-details" @toggle="toggle">
     <summary>预览并发送到飞书</summary>
     <div class="preview-body">
       <p class="hint">按自动告警格式发送本次结果。确认后立即发送一般告警和提示摘要。</p>
@@ -89,19 +89,20 @@ async function send() {
           <option v-for="profile in profiles" :key="profile.id" :value="profile.id">{{ profile.name }}{{ profile.group === profile.name ? '' : `（${profile.group}）` }}</option>
         </select>
       </div>
-      <p v-if="preview" class="target">目标群 <strong>{{ preview.group || '尚未配置' }}</strong></p>
+      <p v-if="preview" class="target">发送目标 <strong>{{ preview.group || '尚未配置' }}</strong></p>
       <p v-if="preview && !preview.configured" class="hint">新增<a href="#feishu-settings">飞书机器人配置</a>后即可发送。</p>
       <label class="redact-choice"><input type="checkbox" v-model="redact" :disabled="sending || loadingProfiles">发送前脱敏</label>
       <p v-if="!redact" class="hint">已关闭脱敏。请确认预览里可以发送的内容。</p>
-      <p v-if="preparing" class="hint" role="status">正在生成预览…</p>
+      <p v-if="preparing || loadingProfiles" class="hint" role="status">{{ preparing ? '正在生成预览…' : '正在读取发送配置…' }}</p>
+      <p v-else-if="preview?.configured && !preview.messages.length" class="hint">当前没有符合发送条件的告警。</p>
       <div v-if="preview" class="message-previews" aria-label="飞书消息预览">
         <pre v-for="(text, index) in preview.messages" :key="index" class="message-preview">{{ text }}</pre>
       </div>
       <div class="send-actions">
-        <button class="secondary" type="button" :disabled="!preview?.configured || preparing || loadingProfiles || sending" @click="send">{{ sending ? '发送中…' : preview ? `立即发送 ${preview.messages.length} 条到飞书` : '发送到飞书' }}</button>
+        <button class="primary" type="button" :disabled="!preview?.configured || !preview.messages.length || preparing || loadingProfiles || sending" @click="send">{{ sending ? '发送中…' : preview ? `立即发送 ${preview.messages.length} 条到飞书` : '发送到飞书' }}</button>
         <button class="refresh-action" type="button" :disabled="preparing || loadingProfiles || sending" @click="loadDestinations">刷新预览</button>
       </div>
-      <p v-if="message" class="hint" role="status">{{ message }}</p>
+      <p v-if="message" class="notice" role="status">{{ message }}</p>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <p v-if="historyError" class="error" role="status">{{ historyError }}</p>
       <details v-if="records.length" class="result-details delivery-history">

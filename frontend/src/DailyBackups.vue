@@ -1,12 +1,15 @@
 <script setup>
+import { DatabaseBackup } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 const props = defineProps({ request: { type: Function, required: true } })
+const emit = defineEmits(['update'])
 const endpoint = '/api/daily-backups'
 const state = ref(null)
 const draft = ref(null)
 const submitting = ref(false)
 const message = ref('')
+const saveFailed = ref(false)
 const error = ref('')
 let timer, stopped = false, revision = 0
 
@@ -20,6 +23,7 @@ const formatTime = seconds => timeLabel.format(seconds * 1000)
 
 function apply(value, reset = false) {
   state.value = value
+  emit('update', value)
   if (!draft.value || reset) draft.value = { enabled:value.enabled, run_time:value.run_time }
 }
 
@@ -39,24 +43,24 @@ async function refresh() {
 
 async function save() {
   if (submitting.value) return
-  submitting.value = true; revision++; message.value = ''
+  submitting.value = true; revision++; message.value = ''; saveFailed.value = false
   try {
     apply(await props.request(endpoint, {
       method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(draft.value),
     }), true)
     message.value = '备份计划已保存。'
-  } catch (exc) { message.value = exc.message }
+  } catch (exc) { saveFailed.value = true; message.value = exc.message }
   finally { submitting.value = false }
 }
 
 async function start() {
   if (submitting.value || running.value) return
-  submitting.value = true; revision++; message.value = ''
+  submitting.value = true; revision++; message.value = ''; saveFailed.value = false
   try {
     await props.request(`${endpoint}/run`, {method:'POST'})
     apply(await props.request(endpoint))
     message.value = '已提交备份任务。'
-  } catch (exc) { message.value = exc.message }
+  } catch (exc) { saveFailed.value = true; message.value = exc.message }
   finally { submitting.value = false }
 }
 
@@ -67,7 +71,7 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
 <template>
   <section class="panel daily-backup" aria-labelledby="daily-backup-heading">
     <div class="section-title">
-      <h2 id="daily-backup-heading">每日备份</h2>
+      <h2 id="daily-backup-heading"><DatabaseBackup />每日备份</h2>
       <p v-if="state">{{ state.enabled ? '定时已启用' : '定时已暂停' }}</p>
     </div>
     <p v-if="error" class="error" role="status">{{ error }}</p>
@@ -81,12 +85,12 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
             <label class="redact-choice"><input v-model="draft.enabled" type="checkbox">启用每日备份</label>
             <p v-if="state.enabled" class="hint">下次执行：{{ formatTime(state.next_run_at) }}。停机错过时，重启后补一次。</p>
             <div class="backup-actions">
-              <button class="secondary" type="submit">保存备份计划</button>
+              <button class="primary" type="submit">保存备份计划</button>
               <button class="secondary" type="button" :disabled="running" @click="start">{{ running ? '备份处理中…' : '立即备份' }}</button>
             </div>
           </fieldset>
         </form>
-        <p class="hint" role="status">{{ message }}</p>
+        <p v-if="message" :class="saveFailed ? 'error' : 'notice'" :role="saveFailed ? 'alert' : 'status'">{{ message }}</p>
         <p v-if="last" class="hint">最近一次：{{ formatTime(last.started_at) }} · {{ labels[last.status] }}</p>
         <p v-if="last?.error" class="error">{{ last.error }}</p>
         <details v-if="state.runs.length">
@@ -123,16 +127,15 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 input[type="time"] { min-height: 42px; padding: 8px 12px; border: 1px solid #ccd7e6; border-radius: 8px; color: #273950; background: #fff; font-size: 13px; }
 .backup-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
-.backup-archives { border-left: 2px solid #dfe7f0; padding-left: 24px; }
 h3 { margin-top: 10px; }
 ul { list-style: none; padding: 0; margin: 0; }
-.backup-archives li { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 11px 0; border-bottom: 1px solid #dfe7f0; font-size: 14px; }
+.backup-archives ul { display: grid; gap: 8px; }
+.backup-archives li { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 10px 12px; background: #fff; border-radius: 8px; font-size: 14px; }
 small { display: block; color: #536782; margin-top: 4px; }
 a { font-weight: 600; color: #315cc8; }
 .backup-runs { margin-top: 8px; font-size: 13px; }
 .backup-runs li { margin: 6px 0; }
 @media (max-width: 760px) {
   .backup-layout { grid-template-columns: 1fr; gap: 14px; }
-  .backup-archives { border-left: 0; border-top: 1px solid #dfe7f0; padding-left: 0; padding-top: 10px; }
 }
 </style>

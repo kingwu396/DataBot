@@ -1,12 +1,14 @@
 <script setup>
+import { CalendarClock } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 const props = defineProps({ logs: Array, request: Function, busy: Boolean, modelUnsaved: Boolean })
-const emit = defineEmits(['open-result', 'run-changed'])
+const emit = defineEmits(['update', 'open-result', 'run-changed'])
 const plan = ref(null)
 const draft = ref(null)
 const saving = ref(false)
 const message = ref('')
+const saveFailed = ref(false)
 const error = ref('')
 const endpoint = '/api/inspection-schedule'
 let timer, revision = 0, stopped = false
@@ -29,6 +31,7 @@ function applyPlan(value, resetForm = false) {
   const previous = plan.value?.last_run
   const latest = value.last_run
   plan.value = value
+  emit('update', value)
   if (resetForm || !draft.value) {
     const { enabled, filename, run_time } = value
     draft.value = { enabled, filename, run_time }
@@ -54,8 +57,9 @@ async function refresh() {
 }
 
 async function save() {
-  message.value = ''
+  message.value = ''; saveFailed.value = false
   if (draft.value.enabled && props.modelUnsaved) {
+    saveFailed.value = true
     message.value = '请先保存模型配置。'
     return
   }
@@ -68,7 +72,7 @@ async function save() {
     applyPlan(value, true)
     error.value = ''
     message.value = value.enabled ? '定时巡检已保存。' : '定时巡检已暂停。'
-  } catch (exc) { message.value = exc.message }
+  } catch (exc) { saveFailed.value = true; message.value = exc.message }
   finally { saving.value = false }
 }
 
@@ -79,7 +83,7 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
 <template>
   <section class="panel schedule-panel" aria-labelledby="schedule-heading">
     <div class="section-title">
-      <h2 id="schedule-heading">定时巡检</h2>
+      <h2 id="schedule-heading"><CalendarClock />定时巡检</h2>
       <p v-if="plan">{{ plan.enabled ? '已启用' : '已暂停' }}</p>
     </div>
     <p v-if="error" class="error" role="status">{{ error }}</p>
@@ -102,9 +106,9 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
           </div>
           <label class="redact-choice"><input v-model="draft.enabled" type="checkbox">启用每日巡检</label>
           <p class="hint">按本轮新增内容自动选择分析方式，使用已保存的模型和脱敏设置。关掉网页后仍可运行，后端重启后会补跑一次错过的巡检。</p>
-          <button class="secondary" type="submit">{{ saving ? '保存中…' : '保存巡检设置' }}</button>
+          <button class="primary" type="submit">{{ saving ? '保存中…' : '保存巡检设置' }}</button>
         </fieldset>
-        <p v-if="message" class="hint" role="status">{{ message }}</p>
+        <p v-if="message" :class="saveFailed ? 'error' : 'notice'" :role="saveFailed ? 'alert' : 'status'">{{ message }}</p>
       </form>
       <div class="schedule-status">
         <dl>
@@ -127,7 +131,7 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .schedule-fields { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 12px; }
 input[type="time"] { width: 100%; min-height: 42px; padding: 8px 12px; border: 1px solid #ccd7e6; border-radius: 8px; color: #273950; background: #fff; font-size: 13px; }
-.schedule-status { border-left: 2px solid #dfe7f0; padding-left: 18px; overflow-wrap: anywhere; }
+.schedule-status { overflow-wrap: anywhere; }
 dl { margin: 0; }
 dt { color: #536782; font-size: 13px; margin-bottom: 6px; }
 dd { margin: 0 0 16px; font-weight: 600; }

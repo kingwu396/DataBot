@@ -12,7 +12,7 @@ if lsof -nP -iTCP:8000 -iTCP:5173 -sTCP:LISTEN >/dev/null 2>&1; then
     exit 1
 fi
 (cd backend && UV_PROJECT_ENVIRONMENT=.venv uv sync --locked)
-if [ ! -d frontend/node_modules ]; then (cd frontend && npm ci); fi
+if [ ! -f frontend/node_modules/@lucide/vue/package.json ]; then (cd frontend && npm ci); fi
 cleanup() { kill "$backend_pid" "$frontend_pid" 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
 (cd backend && UV_PROJECT_ENVIRONMENT=.venv uv run --locked uvicorn main:app --host 127.0.0.1 --port 8000) &

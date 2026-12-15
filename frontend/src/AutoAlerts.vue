@@ -1,4 +1,5 @@
 <script setup>
+import { Bell } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 
 const props = defineProps({
@@ -6,7 +7,7 @@ const props = defineProps({
   settingsVersion: { type: Number, default: 0 },
   canOpenAnalysis: { type: Boolean, default: true },
 })
-const emit = defineEmits(['open-analysis'])
+const emit = defineEmits(['update', 'open-analysis'])
 const endpoint = '/api/alerts'
 const state = ref(null), draft = ref(null), profiles = ref([])
 const busy = ref(false), error = ref(''), message = ref('')
@@ -27,6 +28,7 @@ const formatTime = seconds => timestamp.format(seconds * 1000)
 
 function apply(value, reset = false) {
   state.value = value
+  emit('update', value)
   if (!draft.value || reset) {
     const { enabled, profile_id, window_minutes, digest_time, redact } = value
     draft.value = { enabled, profile_id, window_minutes, digest_time, redact }
@@ -105,7 +107,7 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
 <template>
   <section id="auto-alerts" class="panel" aria-labelledby="auto-alerts-heading">
     <div class="section-title">
-      <h2 id="auto-alerts-heading">自动告警与恢复</h2>
+      <h2 id="auto-alerts-heading"><Bell />自动告警与恢复</h2>
       <p v-if="state" :class="{error:state.problem}">{{ state.problem ? '等待确认飞书配置' : state.enabled ? '自动发送已开启' : '自动发送已暂停' }}</p>
     </div>
     <p v-if="state?.problem" class="error" role="status">{{ state.problem }}</p>
@@ -116,10 +118,10 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
           <select id="alert-target" v-model="draft.profile_id">
             <option value="">选择已保存的配置</option>
             <option v-for="profile in profiles" :key="profile.id" :value="profile.id">
-              {{ profile.name }} · {{ profile.group }}
+              {{ profile.name }}{{ profile.group === profile.name ? '' : ' · ' + profile.group }}
             </option>
           </select>
-          <p v-if="!profiles.length" class="hint">请先在上方添加飞书机器人。</p>
+          <p v-if="!profiles.length" class="hint">请先到<a href="#feishu-settings">飞书机器人</a>添加配置。</p>
           <div class="alert-timing">
             <div>
               <label for="alert-window">一般合并（分钟）</label>
@@ -132,7 +134,7 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
           </div>
           <label class="redact-choice"><input v-model="draft.redact" type="checkbox">发送到飞书前脱敏</label>
           <label class="redact-choice"><input v-model="draft.enabled" type="checkbox">启用自动发送</label>
-          <button class="secondary" type="submit" :disabled="draft.enabled && !target">保存告警设置</button>
+          <button class="primary" type="submit" :disabled="draft.enabled && !target">保存告警设置</button>
         </fieldset>
         <p v-if="state.next_digest_at" class="hint">下次提示摘要：{{ formatTime(state.next_digest_at) }}，有新提示时发送。</p>
         <p class="hint">定时巡检和手动增量巡检完整完成后，严重或升级马上通知，一般合并后通知，普通提示进入每日摘要。</p>
@@ -162,7 +164,7 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
         </ul>
       </div>
     </div>
-    <p v-if="message" class="hint" role="status">{{ message }}</p>
+    <p v-if="message" class="notice" role="status">{{ message }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <details v-if="state" class="alert-history">
       <summary>查看最近发送记录（{{ state.deliveries.length }}）</summary>
@@ -188,26 +190,25 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
 .alert-layout { display: grid; grid-template-columns: minmax(200px, .8fr) minmax(0, 1.2fr); gap: 24px; }
 fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
 .alert-timing { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
-.alert-records { min-width: 0; border-left: 1px solid #dfe7f0; padding-left: 24px; }
+.alert-records { min-width: 0; background: var(--surface-soft); border-radius: 11px; padding: 14px; }
 .alert-tabs, .alert-actions, .delivery-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
-.alert-tabs button { padding: 6px 8px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: #536782; }
-.alert-tabs button[aria-pressed="true"] { border-color: #315cc8; color: #17243b; font-weight: 650; }
-.alert-tabs span { margin-left: 3px; }
-.alert-list { list-style: none; padding: 0; margin: 0; }
-.alert-records .alert-list { max-height: 420px; overflow-y: auto; }
-.alert-list li { padding-block: 13px; border-bottom: 1px solid #dfe7f0; overflow-wrap: anywhere; }
+.alert-tabs { gap: 6px; }
+.alert-tabs button:not([aria-pressed="true"]):hover { background: #fff; }
+.alert-list { display: grid; gap: 8px; list-style: none; padding: 0; margin: 10px 0 0; }
+.alert-records .alert-list { max-height: 420px; overflow-y: auto; padding: 4px; margin-inline: -4px; }
+.alert-list li { padding: 12px 14px; background: var(--surface-soft); border-radius: 9px; overflow-wrap: anywhere; }
+.alert-records .alert-list li { background: #fff; }
 .alert-list p { margin-block: 6px; font-size: 13px; }
 .alert-caption { display: flex; flex-wrap: wrap; gap: 8px; color: #536782; font-size: 12px; margin-bottom: 5px; }
 .alert-level { font-weight: 650; color: #315cc8; }
 .alert-level[data-level="严重"] { color: #a62c38; }
 .alert-level[data-level="一般"] { color: #835300; }
 .evidence-link { border: 0; background: transparent; padding: 4px 0; color: #315cc8; text-decoration: underline; }
-.alert-history { margin-top: 18px; border-top: 1px solid #dfe7f0; padding-top: 14px; }
-.alert-history summary { cursor: pointer; font-weight: 650; color: #273950; }
+.alert-history { margin-top: 18px; }
+.alert-history summary { font-weight: 650; }
 .delivery-row span { color: #536782; font-size: 13px; }
-button:focus-visible, summary:focus-visible { outline: 2px solid #315cc8; outline-offset: 3px; }
+button:focus-visible { outline: 2px solid #315cc8; outline-offset: 3px; }
 @media (max-width: 760px) {
   .alert-layout { grid-template-columns: minmax(0, 1fr); gap: 14px; }
-  .alert-records { border-left: 0; border-top: 1px solid #dfe7f0; padding: 14px 0 0; }
 }
 </style>

@@ -1,310 +1,552 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { marked } from 'marked'
-import DOMPurify from 'dompurify'
-import SegmentCoverage from './SegmentCoverage.vue'
-import RecognitionCoverage from './RecognitionCoverage.vue'
+import {
+  ScanText,
+  History,
+  CalendarClock,
+  Bell,
+  DatabaseBackup,
+  Cpu,
+  Send,
+  Server,
+  ChevronRight,
+  PanelLeft,
+  BookOpen,
+  X,
+  Menu,
+  CalendarDays,
+  Activity,
+  ArrowLeft,
+  CheckCircle2,
+  CircleAlert,
+  LoaderCircle,
+  SlidersHorizontal,
+} from '@lucide/vue'
 import InspectionSchedule from './InspectionSchedule.vue'
 import DailyBackups from './DailyBackups.vue'
 import FeishuSettings from './FeishuSettings.vue'
-import FeishuSend from './FeishuSend.vue'
 import AutoAlerts from './AutoAlerts.vue'
-const logs = ref([]), selected = ref(''), file = ref(null), source = ref('existing')
-const incremental = ref(false)
-const job = ref(null), history = ref([]), error = ref(''), busy = ref(false)
-const stopRequested = ref(false)
-const activeStatuses = ['pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up', 'stopping']
-const statusLabels = {completed:'已完成', partial:'部分识别', failed:'失败', cancelled:'已停止', stopping:'正在停止'}
-const linkedFinding = ref('')
-const linkedIssue = computed(() => job.value?.result?.agents?.recognition?.findings?.find(item => item.id === linkedFinding.value))
-const failureTitle = computed(() => ({
-  backing_up: '异常证据备份未完成',
-  verifying: '巡检位置未确认',
-})[job.value?.result?.failure_stage] || '分析未完成')
-const historyTab = ref('completed'), selectedHistory = ref([]), historyMessage = ref(''), deleting = ref(false)
-const groups = [{id:'completed',label:'分析成功'}, {id:'partial',label:'部分识别'}, {id:'failed',label:'分析失败'}, {id:'cancelled',label:'已停止'}, {id:'active',label:'进行中'}]
-const groupOf = item => activeStatuses.includes(item.status) ? 'active' : item.status
-const visibleHistory = computed(() => history.value.filter(item => groupOf(item) === historyTab.value))
-const allVisibleSelected = computed(() => visibleHistory.value.length > 0 && visibleHistory.value.every(item => selectedHistory.value.includes(item.id)))
-const analysisHtml = computed(() => DOMPurify.sanitize(marked.parse(job.value?.result?.agents?.presentation || job.value?.result?.agents?.analysis || ''), { FORBID_TAGS: ['img', 'style'] }))
-const originalAnalysisHtml = computed(() => DOMPurify.sanitize(marked.parse(job.value?.result?.agents?.analysis || ''), { FORBID_TAGS: ['img', 'style'] }))
-const settings = ref({provider:'openai', profiles:{ollama:{base_url:'http://127.0.0.1:11434',model:''},openai:{base_url:'https://api.openai.com/v1',model:''}}, redact:true, rewrite:false, api_key:'', has_api_key:false})
-const settingsMessage = ref(''), saving = ref(false), testing = ref(false), testMessage = ref('')
-const models = ref([]), loadingModels = ref(false), modelsMessage = ref('')
-let modelsRequestId = 0
-const savedSettings = ref('')
-const feishuSettingsVersion = ref(0)
-const savedRemoteUrl = ref('')
-const keyPlaceholder = computed(() => settings.value.has_api_key && settings.value.profiles.openai.base_url.replace(/\/+$/, '') === savedRemoteUrl.value
-  ? '已保存，留空保持不变' : '按当前服务要求填写')
-const configSnapshot = () => JSON.stringify([settings.value.provider,settings.value.profiles,settings.value.redact,settings.value.rewrite])
-const hasUnsavedSettings = computed(() => configSnapshot() !== savedSettings.value || !!settings.value.api_key)
-let timer
-const size = n => n >= 1048576 ? `${(n/1048576).toFixed(1)} MiB` : `${(n/1024).toFixed(1)} KiB`
+import ModelSettings from './ModelSettings.vue'
+import LogPicker from './LogPicker.vue'
+import AnalysisReport from './AnalysisReport.vue'
+import TaskList from './TaskList.vue'
+import { activeStatuses, statusLabels, size } from './tasks'
+
+const nav = [
+  { id: 'analysis', name: '日志分析', icon: ScanText, desc: '选择一份日志，自动识别异常并生成排查建议。' },
+  {
+    id: 'history',
+    name: '分析历史',
+    icon: History,
+    desc: '可查询最近 50 条记录。分析成功的日志中也可能存在异常。',
+  },
+  {
+    id: 'schedule',
+    name: '定时巡检',
+    icon: CalendarClock,
+    desc: '每天按北京时间增量检查指定文件，自动记录上次处理的位置。',
+  },
+  { id: 'alerts', name: '告警中心', icon: Bell, desc: '管理飞书自动通知，查看待处理问题并确认恢复。' },
+  {
+    id: 'backups',
+    name: '数据备份',
+    icon: DatabaseBackup,
+    desc: '备份演示目录中的业务数据。异常日志证据可在分析结果中下载。',
+  },
+  { id: 'model', name: '模型配置', icon: Cpu, desc: '配置异常识别和问题分析使用的模型。' },
+  { id: 'feishu-settings', name: '飞书机器人', icon: Send, desc: '管理群 Webhook 和企业自建应用的发送目标。' },
+]
+const groups = [
+  { label: '工作台', items: nav.slice(0, 5) },
+  { label: '系统配置', items: nav.slice(5) },
+]
+const modelForm = ref(),
+  model = ref(null),
+  version = ref(0)
+const plan = ref(),
+  alerts = ref(),
+  backup = ref()
+const pending = computed(() => alerts.value?.cases.filter((c) => c.recovered_at === null).length)
+const services = computed(() => [
+  {
+    id: 'schedule',
+    label: '定时巡检',
+    icon: CalendarClock,
+    state: plan.value,
+    note: plan.value?.enabled ? '每天 ' + plan.value.run_time : '按计划检查新增日志',
+  },
+  {
+    id: 'alerts',
+    label: '自动告警',
+    icon: Bell,
+    state: alerts.value,
+    note: alerts.value?.problem
+      ? '请核对飞书配置'
+      : pending.value
+        ? pending.value + ' 条待处理'
+        : '暂无待处理告警',
+  },
+  {
+    id: 'backups',
+    label: '每日备份',
+    icon: DatabaseBackup,
+    state: backup.value,
+    note: backup.value?.enabled ? '每天 ' + backup.value.run_time : '备份原始业务数据',
+  },
+])
+const logs = ref([]),
+  items = ref([]),
+  job = ref(null),
+  finding = ref('')
+const ready = ref(false),
+  loading = ref(false),
+  refreshing = ref(false),
+  deleting = ref(false)
+const busy = ref(false),
+  stopRequested = ref(false),
+  error = ref(''),
+  offline = ref(false)
+const page = ref('analysis'),
+  collapsed = ref(false),
+  mobile = ref(false),
+  guide = ref()
+const active = computed(() => nav.find((i) => i.id === page.value) || nav[0])
+const reporting = computed(() => page.value === 'report')
+const notice = ref(null)
+const deleteDialog = ref(),
+  toDelete = ref([])
+const reportId = ref('')
+function reportPath() {
+  return 'report/' + reportId.value + (finding.value ? '/' + encodeURIComponent(finding.value) : '')
+}
+const today = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  month: 'long',
+  year: 'numeric',
+  day: 'numeric',
+  weekday: 'long',
+}).format(new Date())
+let timer,
+  toastTimer,
+  retryTimer,
+  historySequence = 0
+function toast(text, warning = false) {
+  clearTimeout(toastTimer)
+  notice.value = { text, warning }
+  toastTimer = setTimeout(() => (notice.value = null), 4500)
+}
+function navigate() {
+  const [id, record, target = ''] = location.hash.slice(1).split('/')
+  if (id === 'report' && /^[0-9a-f]{32}$/.test(record)) {
+    page.value = 'report'
+    if (busy.value && reportId.value && record !== reportId.value) {
+      history.replaceState(null, '', '#' + reportPath())
+      toast('请先等待当前分析完成，或停止后再查看其他记录。', true)
+    } else if (!busy.value && job.value?.id !== record) {
+      showResult(record, target)
+    } else if (record === reportId.value) finding.value = target
+  } else page.value = nav.some((i) => i.id === id) ? id : 'analysis'
+  mobile.value = false
+  window.scrollTo(0, 0)
+  if (page.value === 'history') refreshHistory()
+}
+function go(id) {
+  if (location.hash === '#' + id) navigate()
+  else location.hash = id
+}
+watch(page, () => (document.title = (reporting.value ? '分析结果' : active.value.name) + ' · DataBot'))
 async function api(url, opts) {
-  const res = await fetch(url, opts)
-  const body = await res.json()
-  if (!res.ok) throw new Error(body.detail || '请求失败，请稍后重试')
+  let res
+  try {
+    res = await fetch(url, opts)
+  } catch {
+    offline.value = true
+    throw new Error('无法连接本地服务，请检查后端是否运行。')
+  }
+  if (res.status === 502 || res.status === 503 || res.status === 504) offline.value = true
+  const body = await res.json().catch(() => null)
+  if (!body && !res.ok) offline.value = true
+  if (res.ok) offline.value = false
+  if (!res.ok) throw new Error(typeof body?.detail === 'string' ? body.detail : '请求失败，请检查服务或输入内容。')
   return body
 }
-async function refreshHistory() { history.value = await api('/api/analyses') }
-async function refreshScheduledHistory() {
-  try { await refreshHistory() }
-  catch { historyMessage.value = '无法更新最近分析，请检查后端。' }
-}
-function changeHistoryTab(id) { historyTab.value = id; selectedHistory.value = []; historyMessage.value = '' }
-function selectVisible(event) { selectedHistory.value = event.target.checked ? visibleHistory.value.map(item => item.id) : [] }
-async function deleteHistory(ids) {
-  if (!ids.length || deleting.value) return
-  if (!window.confirm(`确定清理 ${ids.length} 条历史记录？普通记录将永久删除，飞书消息或待发告警关联的结果将归档。`)) return
-  deleting.value = true; historyMessage.value = ''
-  try {
-    const {deleted, archived} = await api('/api/analyses/delete', {
-      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ids})
-    })
-    if (job.value && ids.includes(job.value.id)) job.value = null
-    selectedHistory.value = []
-    await refreshHistory()
-    const changes = []
-    if (deleted) changes.push(`已删除 ${deleted} 条普通记录`)
-    if (archived) changes.push(`已归档 ${archived} 条告警相关记录，原链接仍可打开`)
-    historyMessage.value = changes.join('，') + '。'
-  } catch (e) { historyMessage.value = e.message; await refreshHistory() }
-  finally { deleting.value = false }
-}
-async function poll(id) {
-  try {
-    job.value = await api(`/api/analyses/${id}`)
-    if (activeStatuses.includes(job.value.status)) timer = setTimeout(() => poll(id), 1000)
-    else {
-      busy.value = false; stopRequested.value = false
-      if (job.value.status === 'cancelled') changeHistoryTab('cancelled')
-      await refreshHistory()
-    }
-  } catch (e) { error.value = e.message; busy.value = false; stopRequested.value = false }
-}
-async function start() {
-  error.value = ''
-  if (hasUnsavedSettings.value) { error.value = '请先保存模型配置。'; return }
-  if (source.value === 'existing' && !selected.value || source.value === 'upload' && !file.value) { error.value = '请先选择一份日志。'; return }
-  busy.value = true; job.value = null
-  try {
-    let task
-    if (source.value === 'existing') task = await api('/api/analyze', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:selected.value, incremental:incremental.value})})
-    else { const form = new FormData(); form.append('file', file.value); task = await api('/api/upload', {method:'POST', body:form}) }
-    await poll(task.id)
-  } catch (e) { error.value = e.message; busy.value = false }
-}
-function showHistory(item) {
-  if (busy.value) return
-  linkedFinding.value = ''
-  if (activeStatuses.includes(item.status)) { showScheduled(item.id); return }
-  job.value = item; error.value = ''
-}
-async function stopAnalysis() {
-  if (!job.value || !activeStatuses.includes(job.value.status) || stopRequested.value || job.value.status === 'stopping') return
-  stopRequested.value = true; error.value = ''
-  try {
-    await api(`/api/analyses/${job.value.id}/stop`, {method:'POST'})
-  } catch (e) {
-    error.value = e.message; stopRequested.value = false
-  }
-}
-async function showScheduled(id) {
-  if (busy.value) return
-  busy.value = true
-  error.value = ''
-  document.getElementById('analysis-result')?.scrollIntoView()
-  await poll(id)
-}
-watch(() => [settings.value.provider, settings.value.profiles[settings.value.provider].base_url, settings.value.api_key], () => {
-  modelsRequestId++; models.value = []; modelsMessage.value = ''; loadingModels.value = false
-})
-function changeProvider() { settingsMessage.value = '修改后请保存配置。'; testMessage.value = '' }
-function selectModel(event) { if (event.target.value) settings.value.profiles[settings.value.provider].model = event.target.value }
-async function fetchModels() {
-  const requestId = ++modelsRequestId
-  models.value = []; modelsMessage.value = ''; loadingModels.value = true
-  try {
-    const result = await api('/api/settings/models', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({provider:settings.value.provider, base_url:settings.value.profiles[settings.value.provider].base_url, api_key:settings.value.api_key || null})})
-    if (requestId !== modelsRequestId) return
-    models.value = result.models
-    modelsMessage.value = result.models.length ? `获取到 ${result.models.length} 个模型，请在下拉列表中选择。` : '未获取到可用模型，请手动输入模型名称。'
-  } catch (e) { if (requestId === modelsRequestId) modelsMessage.value = e.message }
-  finally { if (requestId === modelsRequestId) loadingModels.value = false }
-}
-async function saveSettings() {
-  saving.value = true; settingsMessage.value = ''
-  try {
-    const saved = await api('/api/settings', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(settings.value)})
-    applyModelSettings(saved); settingsMessage.value = '模型配置已保存。'
-  } catch (e) { settingsMessage.value = e.message } finally { saving.value = false }
-}
-async function testConnection() {
-  if (hasUnsavedSettings.value) { testMessage.value = '请先保存模型配置。'; return }
-  testing.value = true; testMessage.value = ''
-  try { await api('/api/settings/test', {method:'POST'}); testMessage.value = '连接成功，模型已响应。' }
-  catch (e) { testMessage.value = e.message } finally { testing.value = false }
-}
-function applyModelSettings(saved) {
-  settings.value = {...saved, api_key:''}
-  savedSettings.value = configSnapshot()
-  savedRemoteUrl.value = saved.profiles.openai.base_url.replace(/\/+$/, '')
-}
-onMounted(async () => {
+async function refreshLogs() {
+  loading.value = true
   try {
     logs.value = await api('/api/logs')
-    if (logs.value.length) selected.value = logs.value[0].name
-    applyModelSettings(await api('/api/settings'))
+  } finally {
+    loading.value = false
+  }
+}
+async function refreshHistory() {
+  const seq = ++historySequence
+  refreshing.value = true
+  try {
+    const rows = await api('/api/analyses')
+    if (seq === historySequence) items.value = rows
+  } catch (e) {
+    toast(e.message, true)
+  } finally {
+    if (seq === historySequence) refreshing.value = false
+  }
+}
+function confirmDelete(ids) {
+  if (!ids.length || deleting.value) return
+  toDelete.value = [...ids]
+  deleteDialog.value.showModal()
+}
+async function deleteHistory() {
+  const ids = toDelete.value
+  deleteDialog.value.close()
+  if (!ids.length || deleting.value) return
+  deleting.value = true
+  try {
+    const { deleted, archived } = await api('/api/analyses/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    })
+    if (ids.includes(job.value?.id)) job.value = null
+    toast(
+      [deleted && `已删除 ${deleted} 条记录`, archived && `已归档 ${archived} 条记录，原链接仍可打开`]
+        .filter(Boolean)
+        .join('，'),
+    )
+  } catch (e) {
+    toast(e.message, true)
+  } finally {
     await refreshHistory()
-    const params = new URLSearchParams(window.location.search)
-    const analysis = params.get('analysis')
-    if (analysis && /^[0-9a-f]{32}$/.test(analysis)) {
-      linkedFinding.value = params.get('finding') || ''
-      await showScheduled(analysis)
-    } else {
-      const active = history.value.find(item => activeStatuses.includes(item.status))
-      if (active) await showScheduled(active.id)
+    deleting.value = false
+  }
+}
+async function poll(id, started = false) {
+  clearTimeout(timer)
+  try {
+    const current = await api('/api/analyses/' + id)
+    job.value = current
+    if (activeStatuses.includes(current.status)) {
+      timer = setTimeout(() => poll(id, true), 1000)
+      return
     }
-  } catch (e) { error.value = '无法连接本地服务，请检查启动脚本。' }
+    busy.value = false
+    stopRequested.value = false
+    if (started)
+      toast(
+        current.filename + ' · ' + statusLabels[current.status],
+        ['failed', 'partial'].includes(current.status),
+      )
+    await refreshHistory()
+  } catch (e) {
+    if (offline.value && started) {
+      timer = setTimeout(() => poll(id, true), 3000)
+      return
+    }
+    busy.value = false
+    stopRequested.value = false
+    error.value = e.message
+    if (!job.value) {
+      toast(e.message, true)
+      go('analysis')
+    }
+  }
+}
+async function start({ filename, incremental, file }) {
+  if (busy.value || !ready.value || model.value?.dirty) return
+  error.value = ''
+  busy.value = true
+  job.value = null
+  reportId.value = ''
+  finding.value = ''
+  try {
+    let task
+    if (file) {
+      const form = new FormData()
+      form.append('file', file)
+      task = await api('/api/upload', { method: 'POST', body: form })
+    } else
+      task = await api('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename, incremental }),
+      })
+    reportId.value = task.id
+    go(reportPath())
+    await poll(task.id, true)
+  } catch (e) {
+    error.value = e.message
+    busy.value = false
+    toast(e.message, true)
+  }
+}
+async function showResult(id, target = '') {
+  if (busy.value) {
+    if (job.value?.id === id) go(reportPath())
+    return
+  }
+  busy.value = true
+  error.value = ''
+  job.value = null
+  finding.value = /^F[0-9]+$/.test(target) ? target : ''
+  reportId.value = id
+  if (location.hash !== '#' + reportPath()) go(reportPath())
+  await poll(id)
+}
+async function stopAnalysis() {
+  if (!job.value || !activeStatuses.includes(job.value.status) || stopRequested.value) return
+  error.value = ''
+  stopRequested.value = true
+  try {
+    await api('/api/analyses/' + job.value.id + '/stop', { method: 'POST' })
+  } catch (e) {
+    error.value = e.message
+    stopRequested.value = false
+  }
+}
+async function init() {
+  clearTimeout(retryTimer)
+  try {
+    await Promise.all([refreshLogs(), modelForm.value.load(), refreshHistory()])
+    ready.value = true
+    const params = new URLSearchParams(location.search)
+    const analysis = params.get('analysis')
+    const running = items.value.find((i) => activeStatuses.includes(i.status))
+    if (analysis && /^[0-9a-f]{32}$/.test(analysis) && !location.hash)
+      await showResult(analysis, params.get('finding') || '')
+    else if (running && !location.hash.startsWith('#report/')) await showResult(running.id)
+    else navigate()
+  } catch {
+    offline.value = true
+    retryTimer = setTimeout(init, 5000)
+  }
+}
+onMounted(() => {
+  window.addEventListener('hashchange', navigate)
+  init()
 })
-onUnmounted(() => clearTimeout(timer))
+onUnmounted(() => {
+  window.removeEventListener('hashchange', navigate)
+  clearTimeout(timer)
+  clearTimeout(toastTimer)
+  clearTimeout(retryTimer)
+})
 </script>
+
 <template>
-  <div class="shell">
-    <header><div class="brand"><span class="mark">D</span><div><strong>DataBot</strong><span>日志分析工作台</span></div></div><span class="status"><i></i>本地演示</span></header>
-    <main>
-      <div class="intro"><div><p class="eyebrow">日志巡检</p><h1>让日志中的问题<br>更容易被看见。</h1><p class="lead">选择日志，使用两个 Agent 识别和分析异常。</p></div><div class="step-note"><span>分析流程</span><strong>识别 → 分析</strong><p>结果保存在本机，可手动发送到飞书。</p></div></div>
-      <section class="panel model-panel"><div class="section-title"><div><span class="number">01</span><h2>模型配置</h2></div><p>两个 Agent 使用同一配置</p></div>
-        <div class="settings-grid"><div><label for="provider">接入方式</label><select id="provider" v-model="settings.provider" @change="changeProvider"><option value="openai">外部 OpenAI 兼容 API</option><option value="ollama">本机 Ollama</option></select></div><div><label for="base">服务地址</label><input id="base" v-model.trim="settings.profiles[settings.provider].base_url" placeholder="模型服务地址"></div><div><label for="model">模型名称</label><input id="model" v-model.trim="settings.profiles[settings.provider].model" :placeholder="settings.provider === 'ollama' ? '例如 qwen3.5:35b-a3b' : '选择或手动填写模型名称'"><div class="model-list-control"><select aria-label="可用模型" :disabled="!models.length" :value="models.includes(settings.profiles[settings.provider].model) ? settings.profiles[settings.provider].model : ''" @change="selectModel"><option value="">{{models.length ? '选择模型' : '请先获取模型'}}</option><option v-for="model in models" :key="model" :value="model">{{model}}</option></select><button class="secondary" type="button" :disabled="loadingModels || busy || saving || testing" @click="fetchModels">{{loadingModels ? '获取中…' : '获取模型'}}</button></div><p v-if="modelsMessage" class="hint" role="status">{{modelsMessage}}</p></div><div v-if="settings.provider==='openai'"><label for="key">API 密钥</label><input id="key" v-model="settings.api_key" type="password" :placeholder="keyPlaceholder"></div></div>
-        <label class="redact-choice"><input type="checkbox" v-model="settings.redact">发送给模型前脱敏</label><label class="redact-choice"><input type="checkbox" v-model="settings.rewrite">额外调用模型整理表达（增加耗时，默认关闭）</label><p class="hint">{{settings.redact ? '脱敏规则可能无法覆盖所有敏感信息。' : '已关闭脱敏，日志内容将发送给所选模型服务。'}} 远程 API 密钥以本机受限权限文件保存。切换接入方式不会覆盖另一套配置。</p><button class="secondary" :disabled="saving || busy || testing" @click="saveSettings">{{saving ? '保存中…' : '保存配置'}}</button> <button class="secondary" :disabled="saving || busy || testing" @click="testConnection">{{testing ? '测试中…' : '测试连接'}}</button><p class="hint">测试连接只发送简短测试文本，不发送日志；远程服务可能产生调用费用。</p><span v-if="settingsMessage" class="settings-message" role="status">{{settingsMessage}}</span><span v-if="testMessage" class="settings-message" role="status">{{testMessage}}</span>
-      </section>
-      <FeishuSettings :request="api" @saved="feishuSettingsVersion++" />
-      <AutoAlerts :request="api" :settings-version="feishuSettingsVersion"
-        :can-open-analysis="!busy" @open-analysis="showScheduled" />
-      <div class="layout">
-        <section class="panel input-panel"><div class="section-title"><div><span class="number">02</span><h2>选择日志</h2></div><p>每次分析一份文件</p></div>
-          <div class="tabs"><button :class="{active:source==='existing'}" @click="source='existing'">现有日志</button><button :class="{active:source==='upload'}" @click="source='upload'">上传文件</button></div>
-          <div v-if="source==='existing'"><label for="log">选择 predict 目录中的日志</label><select id="log" v-model="selected"><option v-if="!logs.length" value="">未找到日志</option><option v-for="item in logs" :key="item.name" :value="item.name">{{item.name}}　·　{{size(item.size)}}</option></select><p class="hint">直接读取原始文件，不修改文件内容。</p></div>
-          <div v-else><label for="file">选择 .log 或 .txt 文件</label><input id="file" type="file" accept=".log,.txt,text/plain" @change="file=$event.target.files[0]"><p class="hint">上传后在本机分析，最大支持 300 MiB。</p></div>
-          <p class="hint">系统自动选择读法。重复内容多时合并分析，其他情况逐段读原文。增量巡检只看本轮新增或待重试的内容。</p>
-          <label v-if="source==='existing'" class="redact-choice"><input type="checkbox" v-model="incremental" :disabled="busy">增量巡检</label>
-          <p v-if="source==='existing' && incremental" class="hint">首次从头读取，之后处理新增日志。失败的范围会在下次完整重跑。</p>
-          <button class="primary" :disabled="busy" @click="start">{{busy ? '正在分析…' : source==='existing' && incremental ? '开始巡检' : '开始分析'}}</button><p v-if="error" class="error" role="alert">{{error}}</p>
-        </section>
-        <section id="analysis-result" class="panel result-panel"><div class="section-title"><div><span class="number">03</span><h2>分析结果</h2></div><p v-if="job">{{job.filename}}<span v-if="job.trigger === 'scheduled'">　定时巡检</span></p></div>
-          <p v-if="job?.archived" class="hint">这条结果已从最近分析移出，可通过原链接查看和下载证据。</p>
-          <div v-if="linkedFinding && job?.result?.agents" class="example">
-            <template v-if="linkedIssue">
-              <strong>{{linkedIssue.id}} · {{linkedIssue.summary}}</strong>
-              <p class="hint">{{linkedIssue.severity}} · 告警关联的日志证据</p>
-              <p v-if="linkedIssue.severity_note">{{linkedIssue.severity_note}}</p>
-              <pre>{{linkedIssue.evidence}}</pre>
-              <a v-if="linkedIssue.evidence_verified && job.result.evidence_backup?.status === 'completed'"
-                :href="`/api/analyses/${job.id}/findings/${linkedIssue.id}/evidence`">下载此异常的证据 ZIP</a>
-            </template>
-            <p v-else class="hint">该异常在这条分析记录中不存在。</p>
-          </div>
-          <div v-if="job?.result?.inspection" class="hint">
-            <p v-if="job.result.inspection.reset_reason">{{job.result.inspection.reset_reason}}，本轮从文件开头读取。</p>
-            <p v-if="!job.result.inspection.no_new_data">{{job.result.inspection.retry ? '重试范围' : '本轮增量范围'}}为原文第 {{job.result.inspection.first_line.toLocaleString()}}～{{job.result.inspection.last_line.toLocaleString()}} 行。<span v-if="['partial', 'failed'].includes(job.status)">读取位置已保留。</span></p>
-            <p v-if="job.status==='failed' && job.result.evidence_backup?.status==='completed'"><a :href="`/api/analyses/${job.id}/evidence`">下载已备份的原文证据 ZIP</a></p>
-          </div>
-          <div v-if="!job" class="empty"><div class="empty-icon">⌁</div><strong>选择日志，开始第一次分析</strong><p>完成后将在这里显示异常统计与日志片段。</p></div>
-          <div v-else-if="job.result?.inspection?.no_new_data" class="empty"><strong>暂无新增完整日志行</strong><p>下一次巡检会从已记录的位置继续。</p></div>
-          <div v-else-if="activeStatuses.includes(job.status)" class="empty"><div class="spinner"></div><strong>{{stopRequested || job.status==='stopping' ? '正在停止分析…' : job.status==='recognizing' ? '异常识别 Agent 正在识别' : job.status==='analyzing' ? '问题分析 Agent 正在分析' : job.status==='rewriting' ? '正在整理分析结果' : job.status==='backing_up' ? '正在备份异常证据' : '正在扫描日志'}}</strong><RecognitionCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" :format-size="size" /><button class="secondary" type="button" :disabled="stopRequested || job.status==='stopping'" @click="stopAnalysis">停止分析</button></div>
-          <div v-else-if="job.status==='failed' || job.status==='cancelled'"><strong>{{job.status==='cancelled' ? '分析已停止' : failureTitle}}</strong><p class="error">{{job.error}}</p><details v-if="job.result?.agents?.analysis" class="result-details"><summary>查看已完成的问题分析</summary><div class="analysis-markdown" v-html="originalAnalysisHtml"></div></details><RecognitionCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" :format-size="size" /><details v-if="job.result?.recognition_progress?.findings?.length" class="result-details"><summary>查看已识别的发现（{{job.result.recognition_progress.findings.length}} 条）</summary><div v-for="(finding, index) in job.result.recognition_progress.findings" :key="index" class="example"><strong><span v-if="finding.id">{{finding.id}} · </span>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div></details><SegmentCoverage v-if="job.result?.recognition_progress" :recognition="job.result.recognition_progress" /></div>
-          <div v-else-if="job.result"><div class="result-meta">{{job.status==='partial' ? '部分识别，未覆盖全部日志' : job.result.agents ? '分析已完成' : '规则扫描记录'}} <span>{{job.elapsed}} 秒</span></div><div class="metrics"><div><span>日志记录</span><strong>{{job.result.counts.records.toLocaleString()}}</strong></div><div><span>错误记录</span><strong>{{job.result.counts.error.toLocaleString()}}</strong></div><div><span>警告记录</span><strong>{{job.result.counts.warning.toLocaleString()}}</strong></div></div><p class="hint">规则统计可能重叠；本地展示的片段可能含敏感信息。</p>
-            <template v-if="job.result.agents">
-              <p v-if="job.result.automatic_selection" class="hint">
-                <template v-if="job.result.local_summary?.raw_input_bytes">
-                  已自动选择{{job.result.agents.recognition.mode === 'summary' ? '摘要' : '逐段'}}分析。
-                  首轮输入估算为逐段 {{size(job.result.local_summary.raw_input_bytes)}}，摘要 {{size(job.result.local_summary.summary_input_bytes)}}。
-                </template>
-                <template v-else>本轮记录少或没有可合并的重复记录，已自动选择逐段分析。</template>
-              </p>
-              <RecognitionCoverage :recognition="job.result.agents.recognition" :format-size="size" />
-              <p v-if="job.result.evidence_backup?.status === 'completed'" class="hint">
-                已备份 {{job.result.evidence_backup.records}} 条原始证据记录<span v-if="job.result.evidence_backup.verified_records">，已逐条核对</span>。
-                <a :href="`/api/analyses/${job.id}/evidence`">下载证据 ZIP</a>（包含原文）
-              </p>
-              <p v-else-if="job.result.evidence_backup?.status === 'empty'" class="hint">本次没有需要备份的证据。</p>
-              <p v-if="job.result.agents.recognition.note" class="error">{{job.result.agents.recognition.note}}</p>
-              <SegmentCoverage :recognition="job.result.agents.recognition" />
-              <h3>问题分析 Agent <span v-if="job.result.agents.analysis_elapsed != null">· {{job.result.agents.analysis_elapsed}} 秒</span></h3>
-              <p v-if="job.result.agents.presentation_status === 'failed' || job.result.agents.presentation_status === 'skipped'" class="hint">表达优化未完成，当前显示原始分析结果。</p>
-              <p v-if="job.result.agents.presentation" class="hint">以下内容由模型整理，请结合原始分析和日志核查。</p>
-              <p v-if="job.result.agents.not_analyzed_findings" class="hint">本次详细分析未覆盖全部线索，另 {{job.result.agents.not_analyzed_findings}} 条可在识别结果中查看。</p>
-              <div v-if="job.result.agents.brief?.length">
-                <h3>建议先查这些问题</h3>
-                <div v-for="item in job.result.agents.brief" :key="item.id" class="example">
-                  <strong><span v-if="item.severity === '严重'" class="error">【严重】</span>{{item.id}} · {{item.summary}}</strong>
-                  <p v-if="item.stage" class="hint">疑似环节 · {{item.stage}}</p>
-                  <p v-if="item.review_status" class="hint">原文复核 · {{item.review_status}}</p>
-                  <p>{{item.next_step}}</p>
-                  <p v-if="item.check_result">{{item.check_result}}</p>
-                  <template v-if="job.result.evidence_backup?.status === 'completed'">
-                    <a :href="`/api/analyses/${job.id}/findings/${item.id}/evidence`">下载 {{item.id}} 原文</a>
-                    <details v-if="item.related_ids?.length">
-                      <summary>查看 {{item.related_ids.length}} 条同类证据</summary>
-                      <ul>
-                        <li v-for="id in item.related_ids" :key="id">
-                          <a :href="`/api/analyses/${job.id}/findings/${id}/evidence`">下载 {{id}} 原文</a>
-                        </li>
-                      </ul>
-                    </details>
-                    <details v-if="item.related_issues?.length">
-                      <summary>查看相同任务标识的关联线索</summary>
-                      <ul>
-                        <li v-for="relation in item.related_issues" :key="relation.finding_id">
-                          <a :href="`/api/analyses/${job.id}/findings/${relation.finding_id}/evidence`">下载 {{relation.finding_id}}（第 {{relation.line}} 行）</a>
-                          · {{relation.reason}}
-                        </li>
-                      </ul>
-                    </details>
-                  </template>
-                </div>
-              </div>
-              <FeishuSend v-if="job.status==='completed' && !job.archived && job.result.evidence_backup?.status === 'completed'" :key="job.id"
-                :job-id="job.id" :request="api" :settings-version="feishuSettingsVersion" />
-              <details><summary>查看完整问题分析和下一步操作</summary><div class="analysis-markdown" v-html="analysisHtml"></div></details>
-              <details v-if="job.result.agents.raw_analysis"><summary>查看模型原始返回</summary><pre>{{job.result.agents.raw_analysis}}</pre></details>
-              <details v-if="job.result.agents.presentation" class="result-details">
-                <summary>查看原始分析结果</summary>
-                <div class="analysis-markdown" v-html="originalAnalysisHtml"></div>
-              </details>
-              <details class="result-details">
-                <summary>查看异常识别 Agent 的发现（{{job.result.agents.recognition.findings.length}} 条）</summary>
-                <p class="hint"><span v-if="job.result.agents.recognition.elapsed != null">识别耗时 {{job.result.agents.recognition.elapsed}} 秒。</span><span v-if="job.result.agents.recognition.note">{{job.result.agents.recognition.note}}。</span><span v-if="job.result.agents.recognition.omitted_findings">另有 {{job.result.agents.recognition.omitted_findings}} 条识别结果未纳入后续分析。</span></p>
-                <p v-if="!job.result.agents.recognition.findings.length" class="hint">已处理范围内未识别到异常。</p>
-                <div v-for="finding in job.result.agents.recognition.findings" :key="finding.id" class="example">
-                  <p v-if="finding.severity_note" class="hint">{{finding.severity_note}}</p>
-                  <details v-if="finding.source_ids?.length" class="hint">
-                    <summary>查看 {{finding.source_ids.length}} 条来源编号</summary>
-                    <p>{{finding.source_ids.join('、')}}</p>
-                  </details>
-                  <strong><span v-if="finding.id">{{finding.id}} · </span>{{finding.summary}}</strong><p class="hint">{{finding.severity}} · <template v-if="finding.business_observation">原文核对</template><template v-else>{{job.result.agents.recognition.mode === 'summary' ? '摘要批次' : '片段'}} {{finding.chunk}}</template> · {{finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'}}<span v-if="finding.line != null"> · 第 {{finding.line}} 行</span><span v-if="finding.error_record_count > 0"> · 引用的报错记录 {{finding.error_record_count}} 条</span><span v-if="finding.occurrences > 1"> · 引用原始记录 {{finding.occurrences}} 条</span><span v-if="finding.represented_records > finding.occurrences"> · 所引摘要组含 {{finding.represented_records.toLocaleString()}} 条日志</span></p><p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{finding.lines.join('、')}}</p><pre>{{finding.evidence}}</pre><small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small></div>
-              </details>
-            </template>
-            <details class="result-details">
-              <summary>查看规则扫描片段（{{job.result.examples.length}} 条）</summary>
-              <p v-if="!job.result.examples.length" class="hint">未发现符合当前规则的错误或警告，不代表业务一定正常。</p>
-              <div v-for="(item, index) in job.result.examples" :key="index" class="example"><div><span :class="item.type==='错误'?'badge error-badge':'badge'">{{item.type}}</span><span>第 {{item.line}} 行<span v-if="item.exception"> · {{item.exception}}</span></span></div><pre>{{item.excerpt}}</pre><small v-if="item.truncated">片段已截断</small></div>
-            </details>
-          </div>
-        </section>
+  <div class="shell" :class="{ collapsed, mobile }" @keydown.esc="mobile = false">
+    <button v-if="mobile" class="scrim" aria-label="关闭菜单" @click="mobile = false"></button>
+    <aside>
+      <a href="#analysis" class="brand" @click="mobile = false"
+        ><img src="./mark.svg" alt="" /><strong>DataBot</strong></a
+      >
+      <nav aria-label="主导航">
+        <div v-for="group in groups" :key="group.label">
+          <small>{{ group.label }}</small>
+          <a
+            v-for="link in group.items"
+            :key="link.id"
+            :href="'#' + link.id"
+            :title="link.name"
+            :aria-label="link.name"
+            :aria-current="link.id === active.id ? 'page' : undefined"
+            @click="mobile = false"
+          >
+            <component :is="link.icon" :size="19" /><span>{{ link.name }}</span>
+            <b v-if="link.id === 'alerts' && pending">{{ pending }}</b>
+            <i v-if="link.id === 'model' && model?.dirty" title="未保存"></i>
+          </a>
+        </div>
+      </nav>
+      <div class="server" :title="offline ? '本地服务离线' : '本地服务'">
+        <Server :size="20" />
+        <div>
+          本地服务<small
+            ><i class="light" :class="{ off: offline }"></i
+            >{{ offline ? '连接中断' : ready ? '运行正常' : '连接中' }}</small
+          >
+        </div>
       </div>
-      <InspectionSchedule :logs="logs" :request="api" :busy="busy" :model-unsaved="hasUnsavedSettings"
-        @open-result="showScheduled" @run-changed="refreshScheduledHistory" />
-      <DailyBackups :request="api" />
-      <section class="history"><div class="section-title"><div><span class="number">04</span><h2>最近分析</h2></div><p>保存在本机，最多显示 50 条</p></div>
-        <div class="tabs history-tabs" role="tablist" aria-label="按分析状态查看记录"><button v-for="group in groups" :key="group.id" role="tab" :aria-selected="historyTab === group.id" :class="{active:historyTab === group.id}" @click="changeHistoryTab(group.id)">{{group.label}}（{{history.filter(item => groupOf(item) === group.id).length}}）</button></div>
-        <p class="hint">按分析任务的完成状态分类；成功不代表日志没有异常。删除记录不会删除原始日志。</p>
-        <div v-if="visibleHistory.length && historyTab !== 'active'" class="history-actions"><label><input type="checkbox" :checked="allVisibleSelected" @change="selectVisible"> 全选当前分类</label><button class="delete-button" :disabled="!selectedHistory.length || deleting" @click="deleteHistory(selectedHistory)">删除所选（{{selectedHistory.length}}）</button></div>
-        <p v-if="historyMessage" class="hint" role="status">{{historyMessage}}</p><p v-if="!visibleHistory.length" class="hint">当前分类暂无记录。</p>
-        <div v-else class="history-list"><div v-for="item in visibleHistory" :key="item.id" class="history-row"><input v-if="historyTab !== 'active'" type="checkbox" v-model="selectedHistory" :value="item.id" :aria-label="`选择 ${item.filename} ${new Date(item.created_at).toLocaleString('zh-CN')}`"><button class="history-open" @click="showHistory(item)"><span>{{item.filename}}</span><span><template v-if="item.trigger === 'scheduled'">定时巡检　·　</template>{{new Date(item.created_at).toLocaleString('zh-CN')}}　 ·　 {{statusLabels[item.status] || '进行中'}}</span></button><button v-if="historyTab !== 'active'" class="delete-button" :disabled="deleting" :aria-label="`删除 ${item.filename} ${new Date(item.created_at).toLocaleString('zh-CN')}`" @click="deleteHistory([item.id])">删除</button></div></div>
-      </section>
-    </main>
-    <footer>DataBot · 本地日志分析演示</footer>
+    </aside>
+    <div class="workspace">
+      <header>
+        <button
+          class="icon-button desktop"
+          :aria-label="collapsed ? '展开侧栏' : '收起侧栏'"
+          @click="collapsed = !collapsed"
+        >
+          <PanelLeft :size="19" />
+        </button>
+        <button class="icon-button handheld" aria-label="打开菜单" @click="mobile = true">
+          <Menu :size="20" />
+        </button>
+        <div class="crumb">
+          <span>{{ groups[1].items.includes(active) ? '系统配置' : '工作台' }}</span
+          ><ChevronRight :size="14" />{{ reporting ? '分析结果' : active.name }}
+        </div>
+        <div class="tools">
+          <span><CalendarDays :size="16" />{{ today }}</span>
+          <button @click="guide.showModal()"><BookOpen :size="17" />使用指南</button>
+        </div>
+      </header>
+      <main>
+        <div v-if="reporting" class="report-back">
+          <button class="link" @click="go('analysis')"><ArrowLeft :size="15" />返回日志分析</button>
+        </div>
+        <div v-else class="page-head">
+          <div>
+            <h1>{{ active.name }}</h1>
+            <p>{{ active.desc }}</p>
+          </div>
+          <button
+            v-if="page === 'analysis'"
+            class="model-chip secondary"
+            @click="go('model')"
+            title="打开模型配置"
+          >
+            <Cpu :size="17" /><span>{{ model?.dirty ? '模型配置未保存' : model?.name || '配置分析模型' }}</span
+            ><SlidersHorizontal :size="15" />
+          </button>
+        </div>
+        <p class="notice warn" role="alert" v-if="offline">
+          无法连接本地服务，页面数据可能已过期。请检查启动脚本。
+        </p>
+        <button class="live" v-if="busy && reportId && !reporting" @click="go(reportPath())">
+          <LoaderCircle class="spin" :size="18" />{{ job?.filename || '正在提交日志' }}　查看进度<ChevronRight
+            :size="16"
+          />
+        </button>
+        <div v-show="page === 'analysis'">
+          <LogPicker
+            :logs="logs"
+            :format-size="size"
+            :loading="loading"
+            :busy="busy"
+            :dirty="model?.dirty"
+            :model="model?.name"
+            :redact="model?.redact"
+            :ready="ready"
+            @refresh="refreshLogs().catch((e) => toast(e.message, true))"
+            @start="start"
+            @settings="go('model')"
+            @clear="error = ''"
+          >
+            <p class="error" role="alert" v-if="error">{{ error }}</p>
+          </LogPicker>
+          <div class="overview">
+            <TaskList
+              compact
+              :items="items"
+              :busy-id="busy ? reportId || 'submitting' : null"
+              :loading="refreshing"
+              @open="showResult($event.id)"
+              @more="go('history')"
+            />
+            <section class="panel services">
+              <div class="section-title">
+                <h2><Activity />自动化状态</h2>
+              </div>
+              <button v-for="row in services" :key="row.id" @click="go(row.id)">
+                <span class="service-icon" :class="row.id"><component :is="row.icon" :size="19" /></span>
+                <span
+                  >{{ row.label }}<small>{{ row.state ? row.note : '获取状态中…' }}</small></span
+                >
+                <span class="service-status" :class="{ on: row.state?.enabled && !row.state.problem }">{{
+                  !row.state ? '—' : row.state.problem ? '待确认' : row.state.enabled ? '已开启' : '已暂停'
+                }}</span>
+                <ChevronRight :size="15" />
+              </button>
+            </section>
+          </div>
+        </div>
+        <TaskList
+          v-show="page === 'history'"
+          :items="items"
+          :deleting="deleting"
+          :loading="refreshing"
+          :busy-id="busy ? reportId || 'submitting' : null"
+          @open="showResult($event.id)"
+          @delete="confirmDelete"
+          @refresh="refreshHistory"
+        />
+        <template v-if="reporting">
+          <p class="error" role="alert" v-if="error">{{ error }}</p>
+          <AnalysisReport
+            v-if="job"
+            :key="job.id"
+            :job="job"
+            :linked-finding="finding"
+            :stop-requested="stopRequested"
+            :request="api"
+            :settings-version="version"
+            @stop="stopAnalysis"
+          />
+          <div class="empty panel" v-else><LoaderCircle class="spin" />正在加载分析记录…</div>
+        </template>
+        <InspectionSchedule
+          v-show="page === 'schedule'"
+          :logs="logs"
+          :request="api"
+          :busy="busy"
+          :model-unsaved="model?.dirty"
+          @update="plan = $event"
+          @open-result="showResult"
+          @run-changed="refreshHistory"
+        />
+        <DailyBackups v-show="page === 'backups'" :request="api" @update="backup = $event" />
+        <ModelSettings
+          v-show="page === 'model'"
+          ref="modelForm"
+          :busy="busy"
+          :request="api"
+          @state="model = $event"
+        />
+        <FeishuSettings v-show="page === 'feishu-settings'" :request="api" @saved="version++" />
+        <AutoAlerts
+          v-show="page === 'alerts'"
+          :request="api"
+          :settings-version="version"
+          :can-open-analysis="!busy"
+          @update="alerts = $event"
+          @open-analysis="showResult"
+        />
+      </main>
+    </div>
+    <transition name="toast"
+      ><div v-if="notice" class="toast" :class="{ warning: notice.warning }" :role="notice.warning ? 'alert' : 'status'">
+        <component :is="notice.warning ? CircleAlert : CheckCircle2" :size="18" />{{ notice.text }}
+        <button class="icon-button" @click="notice = null" aria-label="关闭提示"><X :size="16" /></button></div
+    ></transition>
+    <dialog ref="deleteDialog" aria-labelledby="delete-title">
+      <div class="guide">
+        <h2 id="delete-title">确定清理 {{ toDelete.length }} 条分析记录？</h2>
+        <p>普通记录将永久删除，原始日志会保留。与飞书消息或待发告警关联的记录会归档，原链接仍可访问。</p>
+        <div class="button-row">
+          <button autofocus class="secondary" @click="deleteDialog.close()">取消</button>
+          <button class="secondary destructive" @click="deleteHistory">确认清理</button>
+        </div>
+      </div>
+    </dialog>
+    <dialog ref="guide" @click.self="guide.close()">
+      <div class="guide">
+        <div class="section-title">
+          <h2><BookOpen />使用指南</h2>
+          <button class="icon-button" aria-label="关闭指南" @click="guide.close()"><X /></button>
+        </div>
+        <h3>选择模型和日志</h3>
+        <p>
+          在模型配置中保存服务并测试连接。返回日志分析，选择 predict
+          目录的日志或上传文件。远程模型可能产生费用，发送前请核对脱敏设置。
+        </p>
+        <h3>分析整份日志还是只看新增内容？</h3>
+        <p>
+          默认分析整份文件。开启增量巡检后，第一次从头读，后续只读新增内容并重试未完成的范围。系统会自动选择摘要或逐段分析。
+        </p>
+        <h3>核对问题并通知负责人</h3>
+        <p>
+          先看排查建议，再到异常识别和规则扫描核对原文。有证据的完整结果可以预览并发送到飞书。自动告警只处理符合条件的增量巡检和定时巡检。
+        </p>
+        <h3>保持巡检运行</h3>
+        <p>关闭网页后，后端仍可执行定时任务。请保持本机服务运行，计划时间以北京时间为准。</p>
+      </div>
+    </dialog>
   </div>
 </template>
