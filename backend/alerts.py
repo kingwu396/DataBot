@@ -254,7 +254,7 @@ def digest_text(hints, evidence_note):
 
 def redact_delivery(text):
     # Keep program-generated links while redacting any URLs in log-derived fields.
-    parts = re.split(r'(http://127\.0\.0\.1:5173/\?analysis=[0-9a-f]{32}&finding=F[0-9]+)', text)
+    parts = re.split(r'(http://127\.0\.0\.1:5173/\?analysis=[0-9a-f]{32}&finding=F[0-9]+(?:&project=[a-z][a-z0-9_-]{0,31})?)', text)
     return ''.join(part if index % 2 else feishu.redact(part) for index, part in enumerate(parts))
 
 

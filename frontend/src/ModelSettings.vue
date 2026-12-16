@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
 import { Cpu } from '@lucide/vue'
+import PrivacyWarning from './PrivacyWarning.vue'
 const props = defineProps({ request: Function, busy: Boolean })
 const api = props.request
 const emit = defineEmits(['state'])
@@ -143,6 +144,7 @@ watch([saved, hasUnsavedSettings], () => {
   if (value)
     emit('state', {
       name: value.profiles[value.provider].model,
+      provider: value.provider,
       redact: value.redact,
       dirty: hasUnsavedSettings.value,
     })
@@ -214,14 +216,16 @@ defineExpose({ load })
           ><input id="key" v-model="settings.api_key" type="password" :placeholder="keyPlaceholder" />
         </div>
       </div>
-      <label class="redact-choice"><input type="checkbox" v-model="settings.redact" />发送给模型前脱敏</label
-      ><label class="redact-choice"
-        ><input type="checkbox" v-model="settings.rewrite" />额外调用模型整理表达（增加耗时，默认关闭）</label
-      >
+      <label class="redact-choice"><input type="checkbox" v-model="settings.redact" />发送给模型前脱敏</label>
+      <PrivacyWarning
+        v-if="!settings.redact"
+        :destination="settings.provider === 'ollama' ? '所选 Ollama 服务' : '所选外部模型服务'"
+      />
+      <label class="redact-choice">
+        <input type="checkbox" v-model="settings.rewrite" />额外调用模型整理表达（增加耗时，默认关闭）
+      </label>
       <p class="hint">
-        {{
-          settings.redact ? '脱敏规则可能无法覆盖所有敏感信息。' : '已关闭脱敏，日志内容将发送给所选模型服务。'
-        }}
+        <template v-if="settings.redact">脱敏规则可能无法覆盖所有敏感信息。</template>
         远程 API 密钥以本机受限权限文件保存。切换接入方式不会覆盖另一套配置。
       </p>
     </fieldset>

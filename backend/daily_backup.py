@@ -154,7 +154,7 @@ def run(connect, data_dir, job_id, month):
         if isinstance(exc, RuntimeError):
             message = str(exc)
         elif isinstance(exc, OSError):
-            message = '无法读写备份，请检查 data/raw、磁盘空间和目录权限'
+            message = '无法读写备份，请检查项目数据目录、磁盘空间和目录权限'
         else:
             LOGGER.exception('日常备份未完成')
             message = '日常备份未完成，请稍后重试'

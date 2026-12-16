@@ -14,7 +14,16 @@ import {
   BookOpen,
   X,
   Menu,
-  CalendarDays,
+  Layers,
+  LayoutDashboard,
+  Folders,
+  ChevronsUpDown,
+  Plus,
+  Check,
+  RefreshCw,
+  Search,
+  CircleHelp,
+  FolderOpen,
   Activity,
   ArrowLeft,
   CheckCircle2,
@@ -32,37 +41,44 @@ import AnalysisReport from './AnalysisReport.vue'
 import TaskList from './TaskList.vue'
 import { activeStatuses, statusLabels, size } from './tasks'
 
+import LogActivity from './LogActivity.vue'
+import ThemeSwitch from './ThemeSwitch.vue'
+import ProjectManager from './ProjectManager.vue'
+import { projectId, projectUrl, switchProject } from './project'
 const nav = [
-  { id: 'analysis', name: '日志分析', icon: ScanText, desc: '选择一份日志，自动识别异常并生成排查建议。' },
+  { id: 'overview', name: '运行总览', icon: LayoutDashboard },
+  { id: 'projects', name: '项目管理', icon: Folders },
+  { id: 'analysis', name: '日志分析', icon: ScanText },
   {
     id: 'history',
     name: '分析历史',
     icon: History,
-    desc: '可查询最近 50 条记录。分析成功的日志中也可能存在异常。',
   },
   {
     id: 'schedule',
     name: '定时巡检',
     icon: CalendarClock,
-    desc: '每天按北京时间增量检查指定文件，自动记录上次处理的位置。',
   },
-  { id: 'alerts', name: '告警中心', icon: Bell, desc: '管理飞书自动通知，查看待处理问题并确认恢复。' },
+  { id: 'alerts', name: '告警中心', icon: Bell },
   {
     id: 'backups',
     name: '数据备份',
     icon: DatabaseBackup,
-    desc: '备份演示目录中的业务数据。异常日志证据可在分析结果中下载。',
   },
-  { id: 'model', name: '模型配置', icon: Cpu, desc: '配置异常识别和问题分析使用的模型。' },
-  { id: 'feishu-settings', name: '飞书机器人', icon: Send, desc: '管理群 Webhook 和企业自建应用的发送目标。' },
+  { id: 'model', name: '模型配置', icon: Cpu },
+  { id: 'feishu-settings', name: '飞书机器人', icon: Send },
 ]
 const groups = [
-  { label: '工作台', items: nav.slice(0, 5) },
-  { label: '系统配置', items: nav.slice(5) },
+  { label: '工作空间', items: nav.slice(0, 2) },
+  { label: '监控与运维', items: nav.slice(2, 7) },
+  { label: '项目配置', items: nav.slice(7) },
 ]
 const modelForm = ref(),
   model = ref(null),
   version = ref(0)
+const modelDestination = computed(() =>
+  model.value?.provider === 'ollama' ? '所选 Ollama 服务' : '所选外部模型服务',
+)
 const plan = ref(),
   alerts = ref(),
   backup = ref()
@@ -106,11 +122,11 @@ const busy = ref(false),
   stopRequested = ref(false),
   error = ref(''),
   offline = ref(false)
-const page = ref('analysis'),
+const page = ref('overview'),
   collapsed = ref(false),
   mobile = ref(false),
   guide = ref()
-const active = computed(() => nav.find((i) => i.id === page.value) || nav[0])
+const active = computed(() => nav.find((i) => i.id === page.value) || nav[2])
 const reporting = computed(() => page.value === 'report')
 const notice = ref(null)
 const deleteDialog = ref(),
@@ -119,16 +135,107 @@ const reportId = ref('')
 function reportPath() {
   return 'report/' + reportId.value + (finding.value ? '/' + encodeURIComponent(finding.value) : '')
 }
-const today = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai',
-  month: 'long',
-  year: 'numeric',
-  day: 'numeric',
-  weekday: 'long',
-}).format(new Date())
+const projects = ref([]),
+  projectMenu = ref(false),
+  manager = ref(),
+  picker = ref(),
+  historyTable = ref()
+const project = computed(() => projects.value.find((p) => p.id === projectId))
+const overview = computed(() => page.value === 'overview')
+watch(
+  [page, () => project.value?.name],
+  () => {
+    const title = reporting.value ? '分析结果' : active.value.name
+    document.title = [title, project.value?.name, 'DataBot']
+      .filter((v, i, a) => v && a.indexOf(v) === i)
+      .join(' · ')
+  },
+  { immediate: true },
+)
+const projectError = ref('')
+const palette = ref(),
+  search = ref('')
+const results = computed(() => {
+  const matches = (name) => name.toLowerCase().includes(search.value.trim().toLowerCase())
+  return [
+    ...nav
+      .filter((i) => matches(i.name))
+      .map((i) => ({ label: i.name, note: '页面', icon: i.icon, open: () => go(i.id) })),
+    ...projects.value
+      .filter((p) => !p.archived && !p.unavailable && matches(p.name))
+      .map((p) => ({ label: p.name, note: '项目', icon: Folders, open: () => switchProject(p.id) })),
+    ...logs.value
+      .filter((f) => matches(f.name))
+      .slice(0, 8)
+      .map((f) => ({ label: f.name, note: size(f.size), icon: FolderOpen, open: () => pickLog(f.name) })),
+  ]
+})
+function closeMenus() {
+  mobile.value = false
+  projectMenu.value = false
+}
+function toggleProjects() {
+  projectMenu.value = !projectMenu.value
+  if (projectMenu.value) refreshProjects().catch(e=>toast(e.message,true))
+}
+function changeProject(id) {
+  closeMenus()
+  switchProject(id, reporting.value ? 'overview' : page.value)
+}
+function openPalette() {
+  search.value = ''
+  palette.value.showModal()
+}
+function shortcuts(event) {
+  if (
+    (event.metaKey || event.ctrlKey) &&
+    event.key.toLowerCase() === 'k' &&
+    !document.querySelector('dialog[open]')
+  ) {
+    event.preventDefault()
+    openPalette()
+  }
+}
+function selectResult(result) {
+  if (!result) return
+  palette.value.close()
+  result.open()
+}
+function pickLog(filename) {
+  go('analysis')
+  picker.value.select(filename)
+}
+function filteredHistory(tab) {
+  historyTable.value.filter(tab)
+  go('history')
+}
+async function refreshProjects() {
+  const rows = await api('/api/projects')
+  const next = rows.find((row) => row.id === projectId)
+  if (ready.value && overview.value && next && project.value) {
+    if (next.log_count !== project.value.log_count && !loading.value)
+      refreshLogs().catch((e) => toast(e.message, true))
+    if (next.last?.id !== items.value[0]?.id || next.last?.status !== items.value[0]?.status) refreshHistory()
+  }
+  projects.value = rows
+}
+async function refreshDashboard() {
+  try {
+    await Promise.all([refreshProjects(), refreshLogs(), refreshHistory()])
+  } catch (e) {
+    toast(e.message, true)
+  }
+}
+function checkDraft(event) {
+  if (model.value?.dirty || document.querySelector('.profile-editor, .project-form:focus-within')) {
+    event.preventDefault()
+    event.returnValue = true
+  }
+}
 let timer,
   toastTimer,
   retryTimer,
+  dashboardTimer,
   historySequence = 0
 function toast(text, warning = false) {
   clearTimeout(toastTimer)
@@ -145,20 +252,22 @@ function navigate() {
     } else if (!busy.value && job.value?.id !== record) {
       showResult(record, target)
     } else if (record === reportId.value) finding.value = target
-  } else page.value = nav.some((i) => i.id === id) ? id : 'analysis'
+  } else page.value = nav.some((i) => i.id === id) ? id : 'overview'
+  projectMenu.value = false
   mobile.value = false
   window.scrollTo(0, 0)
   if (page.value === 'history') refreshHistory()
+  if (ready.value && ['projects', 'overview'].includes(page.value))
+    refreshProjects().catch((e) => toast(e.message, true))
 }
 function go(id) {
   if (location.hash === '#' + id) navigate()
   else location.hash = id
 }
-watch(page, () => (document.title = (reporting.value ? '分析结果' : active.value.name) + ' · DataBot'))
 async function api(url, opts) {
   let res
   try {
-    res = await fetch(url, opts)
+    res = await fetch(projectUrl(url), opts)
   } catch {
     offline.value = true
     throw new Error('无法连接本地服务，请检查后端是否运行。')
@@ -167,7 +276,9 @@ async function api(url, opts) {
   const body = await res.json().catch(() => null)
   if (!body && !res.ok) offline.value = true
   if (res.ok) offline.value = false
-  if (!res.ok) throw new Error(typeof body?.detail === 'string' ? body.detail : '请求失败，请检查服务或输入内容。')
+  if (res.status === 422 && Array.isArray(body?.detail)) throw new Error('输入格式不正确，请核对填写的内容。')
+  if (!res.ok)
+    throw new Error(typeof body?.detail === 'string' ? body.detail : '请求失败，请检查服务或输入内容。')
   return body
 }
 async function refreshLogs() {
@@ -230,6 +341,7 @@ async function poll(id, started = false) {
     }
     busy.value = false
     stopRequested.value = false
+    if (overview.value || page.value === 'projects') refreshProjects().catch((e) => toast(e.message, true))
     if (started)
       toast(
         current.filename + ' · ' + statusLabels[current.status],
@@ -250,8 +362,8 @@ async function poll(id, started = false) {
     }
   }
 }
-async function start({ filename, incremental, file }) {
-  if (busy.value || !ready.value || model.value?.dirty) return
+async function start({ filename, file }) {
+  if (busy.value || !ready.value || model.value?.dirty || project.value?.archived) return
   error.value = ''
   busy.value = true
   job.value = null
@@ -267,7 +379,7 @@ async function start({ filename, incremental, file }) {
       task = await api('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filename, incremental }),
+        body: JSON.stringify({ filename, incremental: true }),
       })
     reportId.value = task.id
     go(reportPath())
@@ -305,15 +417,28 @@ async function stopAnalysis() {
 async function init() {
   clearTimeout(retryTimer)
   try {
-    await Promise.all([refreshLogs(), modelForm.value.load(), refreshHistory()])
+    await refreshProjects()
+    if (!project.value) {
+      projectError.value = '当前项目不存在'
+      return
+    }
+    await Promise.all([
+      refreshLogs().catch((e) => toast(e.message, true)),
+      modelForm.value.load(),
+      refreshHistory(),
+    ])
     ready.value = true
     const params = new URLSearchParams(location.search)
     const analysis = params.get('analysis')
     const running = items.value.find((i) => activeStatuses.includes(i.status))
     if (analysis && /^[0-9a-f]{32}$/.test(analysis) && !location.hash)
       await showResult(analysis, params.get('finding') || '')
-    else if (running && !location.hash.startsWith('#report/')) await showResult(running.id)
-    else navigate()
+    else if (running && !location.hash.startsWith('#report/')) {
+      navigate()
+      busy.value = true
+      reportId.value = running.id
+      await poll(running.id, true)
+    } else navigate()
   } catch {
     offline.value = true
     retryTimer = setTimeout(init, 5000)
@@ -321,10 +446,21 @@ async function init() {
 }
 onMounted(() => {
   window.addEventListener('hashchange', navigate)
+  window.addEventListener('beforeunload', checkDraft)
+  window.addEventListener('keydown', shortcuts)
   init()
+  dashboardTimer = setInterval(() => {
+    if (!ready.value || document.hidden || !['overview', 'projects'].includes(page.value)) return
+    refreshProjects().catch(() => {
+      offline.value = true
+    })
+  }, 15000)
 })
 onUnmounted(() => {
   window.removeEventListener('hashchange', navigate)
+  window.removeEventListener('beforeunload', checkDraft)
+  window.removeEventListener('keydown', shortcuts)
+  clearInterval(dashboardTimer)
   clearTimeout(timer)
   clearTimeout(toastTimer)
   clearTimeout(retryTimer)
@@ -332,10 +468,14 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="shell" :class="{ collapsed, mobile }" @keydown.esc="mobile = false">
+  <div
+    class="shell"
+    :class="{ collapsed, mobile }"
+    @keydown.esc="closeMenus"
+  >
     <button v-if="mobile" class="scrim" aria-label="关闭菜单" @click="mobile = false"></button>
     <aside>
-      <a href="#analysis" class="brand" @click="mobile = false"
+      <a href="#overview" class="brand" @click="mobile = false"
         ><img src="./mark.svg" alt="" /><strong>DataBot</strong></a
       >
       <nav aria-label="主导航">
@@ -378,23 +518,78 @@ onUnmounted(() => {
         <button class="icon-button handheld" aria-label="打开菜单" @click="mobile = true">
           <Menu :size="20" />
         </button>
-        <div class="crumb">
-          <span>{{ groups[1].items.includes(active) ? '系统配置' : '工作台' }}</span
-          ><ChevronRight :size="14" />{{ reporting ? '分析结果' : active.name }}
+        <div
+          class="project-switch"
+          @focusout="!$event.currentTarget.contains($event.relatedTarget) && (projectMenu = false)"
+        >
+          <button
+            :aria-expanded="projectMenu"
+            aria-label="切换项目"
+            @click="toggleProjects"
+          >
+            <Layers :size="17" /><strong>{{ project?.name || '选择项目' }}</strong
+            ><ChevronsUpDown :size="14" />
+          </button>
+          <div v-if="projectMenu" class="project-menu">
+            <small>切换项目</small>
+            <button
+              v-for="p in projects.filter((p) => !p.archived)"
+              :key="p.id"
+              :disabled="p.unavailable"
+              @mousedown.prevent
+              @click="changeProject(p.id)"
+            >
+              <Folders :size="16" />{{ p.name }}<Check v-if="p.id === projectId" :size="16" />
+            </button>
+            <button
+              @mousedown.prevent
+              @click="go('projects')"
+            >
+              <Plus :size="16" />管理项目
+            </button>
+          </div>
         </div>
+        <div class="crumb"><ChevronRight :size="14" />{{ reporting ? '分析结果' : active.name }}</div>
         <div class="tools">
-          <span><CalendarDays :size="16" />{{ today }}</span>
-          <button @click="guide.showModal()"><BookOpen :size="17" />使用指南</button>
+          <button class="quick" aria-label="快速搜索" @click="openPalette">
+            <Search :size="16" /><span>搜索日志、项目或页面</span><kbd>⌘ K</kbd>
+          </button>
+          <ThemeSwitch />
+          <button class="icon-button" @click="go('alerts')" aria-label="查看告警">
+            <Bell :size="18" /><i v-if="pending" />
+          </button>
+          <button class="icon-button" title="使用指南" aria-label="使用指南" @click="guide.showModal()">
+            <CircleHelp :size="18" />
+          </button>
         </div>
       </header>
       <main>
+        <p v-if="projectError" class="error" role="alert">
+          {{ projectError }}　<a href="/#projects">返回项目管理</a>
+        </p>
+        <p v-if="project?.archived" class="notice warn">
+          项目已归档，仅供查阅。<a href="/#projects">返回项目管理</a>
+        </p>
         <div v-if="reporting" class="report-back">
           <button class="link" @click="go('analysis')"><ArrowLeft :size="15" />返回日志分析</button>
         </div>
         <div v-else class="page-head">
-          <div>
-            <h1>{{ active.name }}</h1>
-            <p>{{ active.desc }}</p>
+          <h1>{{ active.name }}</h1>
+          <div v-if="overview || page === 'projects'" class="button-row">
+            <button
+              class="icon-button"
+              aria-label="刷新总览"
+              :disabled="loading || refreshing"
+              @click="refreshDashboard"
+            >
+              <RefreshCw :size="17" :class="{ spin: loading || refreshing }" />
+            </button>
+            <button :class="overview ? 'secondary' : 'primary'" @click="manager.create()">
+              <Plus :size="16" />新建项目
+            </button>
+            <button v-if="overview" class="primary" @click="go('analysis')">
+              <ScanText :size="17" />日志巡检
+            </button>
           </div>
           <button
             v-if="page === 'analysis'"
@@ -402,7 +597,9 @@ onUnmounted(() => {
             @click="go('model')"
             title="打开模型配置"
           >
-            <Cpu :size="17" /><span>{{ model?.dirty ? '模型配置未保存' : model?.name || '配置分析模型' }}</span
+            <Cpu :size="17" /><span>{{
+              model?.dirty ? '模型配置未保存' : model?.name || '配置分析模型'
+            }}</span
             ><SlidersHorizontal :size="15" />
           </button>
         </div>
@@ -414,8 +611,31 @@ onUnmounted(() => {
             :size="16"
           />
         </button>
-        <div v-show="page === 'analysis'">
+        <LogActivity
+          v-if="overview"
+          :logs="logs"
+          :items="items"
+          :pending="pending"
+          :directory="project?.logs"
+          @pick="pickLog"
+          @history="filteredHistory"
+          @alerts="go('alerts')"
+        />
+        <ProjectManager
+          v-if="overview || page === 'projects'"
+          :key="page"
+          ref="manager"
+          :compact="overview"
+          :request="api"
+          :rows="projects"
+          @changed="refreshProjects().catch((e) => toast(e.message, true))"
+          @notify="toast"
+        />
+        <div v-show="page === 'analysis' || overview">
           <LogPicker
+            ref="picker"
+            v-show="!overview"
+            :directory="project?.logs"
             :logs="logs"
             :format-size="size"
             :loading="loading"
@@ -423,7 +643,8 @@ onUnmounted(() => {
             :dirty="model?.dirty"
             :model="model?.name"
             :redact="model?.redact"
-            :ready="ready"
+            :model-destination="modelDestination"
+            :ready="ready && !project?.archived"
             @refresh="refreshLogs().catch((e) => toast(e.message, true))"
             @start="start"
             @settings="go('model')"
@@ -458,6 +679,7 @@ onUnmounted(() => {
           </div>
         </div>
         <TaskList
+          ref="historyTable"
           v-show="page === 'history'"
           :items="items"
           :deleting="deleting"
@@ -487,11 +709,18 @@ onUnmounted(() => {
           :request="api"
           :busy="busy"
           :model-unsaved="model?.dirty"
+          :model-redaction-off="!!model?.name && model.redact === false"
+          :model-destination="modelDestination"
           @update="plan = $event"
           @open-result="showResult"
           @run-changed="refreshHistory"
         />
-        <DailyBackups v-show="page === 'backups'" :request="api" @update="backup = $event" />
+        <DailyBackups
+          :directory="project?.raw"
+          v-show="page === 'backups'"
+          :request="api"
+          @update="backup = $event"
+        />
         <ModelSettings
           v-show="page === 'model'"
           ref="modelForm"
@@ -499,7 +728,12 @@ onUnmounted(() => {
           :request="api"
           @state="model = $event"
         />
-        <FeishuSettings v-show="page === 'feishu-settings'" :request="api" @saved="version++" />
+        <FeishuSettings
+          :project-name="project?.name"
+          v-show="page === 'feishu-settings'"
+          :request="api"
+          @saved="version++"
+        />
         <AutoAlerts
           v-show="page === 'alerts'"
           :request="api"
@@ -511,9 +745,16 @@ onUnmounted(() => {
       </main>
     </div>
     <transition name="toast"
-      ><div v-if="notice" class="toast" :class="{ warning: notice.warning }" :role="notice.warning ? 'alert' : 'status'">
+      ><div
+        v-if="notice"
+        class="toast"
+        :class="{ warning: notice.warning }"
+        :role="notice.warning ? 'alert' : 'status'"
+      >
         <component :is="notice.warning ? CircleAlert : CheckCircle2" :size="18" />{{ notice.text }}
-        <button class="icon-button" @click="notice = null" aria-label="关闭提示"><X :size="16" /></button></div
+        <button class="icon-button" @click="notice = null" aria-label="关闭提示">
+          <X :size="16" />
+        </button></div
     ></transition>
     <dialog ref="deleteDialog" aria-labelledby="delete-title">
       <div class="guide">
@@ -525,20 +766,40 @@ onUnmounted(() => {
         </div>
       </div>
     </dialog>
+    <dialog ref="palette" class="palette" @click.self="palette.close()">
+      <div class="finder">
+        <Search :size="18" /><input
+          v-model="search"
+          autofocus
+          placeholder="查找日志、项目或页面"
+          aria-label="搜索工作空间"
+          @keydown.enter="selectResult(results[0])"
+        /><button @click="palette.close()">Esc</button>
+      </div>
+      <div class="matches">
+        <button v-for="(result, index) in results" :key="index" @click="selectResult(result)">
+          <component :is="result.icon" :size="17" />{{ result.label }}<small>{{ result.note }}</small>
+        </button>
+        <p class="hint" v-if="!results.length">未找到匹配项</p>
+      </div>
+    </dialog>
     <dialog ref="guide" @click.self="guide.close()">
       <div class="guide">
         <div class="section-title">
           <h2><BookOpen />使用指南</h2>
           <button class="icon-button" aria-label="关闭指南" @click="guide.close()"><X /></button>
         </div>
+        <h3>项目管理</h3>
+        <p>
+          在项目管理中新建项目，按提示放入日志和业务数据。顶部切换项目，每个项目有自己的模型、通知和计划。总览曲线按文件名排序，点击曲线可选中日志。
+        </p>
         <h3>选择模型和日志</h3>
         <p>
-          在模型配置中保存服务并测试连接。返回日志分析，选择 predict
-          目录的日志或上传文件。远程模型可能产生费用，发送前请核对脱敏设置。
+          在模型配置中保存服务并测试连接。返回日志分析，选择当前项目目录的日志或上传文件。远程模型可能产生费用，发送前请核对脱敏设置。
         </p>
-        <h3>分析整份日志还是只看新增内容？</h3>
+        <h3>巡检会读取哪些日志？</h3>
         <p>
-          默认分析整份文件。开启增量巡检后，第一次从头读，后续只读新增内容并重试未完成的范围。系统会自动选择摘要或逐段分析。
+          现有日志统一使用增量巡检，第一次从头读取，后续检查新增内容并重试未完成的范围。上传的文件会整份分析。
         </p>
         <h3>核对问题并通知负责人</h3>
         <p>

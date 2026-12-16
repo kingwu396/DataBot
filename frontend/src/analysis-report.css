@@ -1,16 +1,16 @@
 .report {
-  --report-navy: #142341;
-  --report-night: #192e52;
-  --report-muted: #bfd0eb;
-  --report-canvas: #f1f5fb;
-  --report-selected: #e5edff;
+  --report-navy: var(--surface);
+  --report-night: transparent;
+  --report-muted: var(--text);
+  --report-canvas: var(--surface-soft);
+  --report-selected: var(--selected);
   min-width: 0;
 }
 
 .report-overview {
   padding: 24px 26px;
   background: var(--report-navy);
-  color: #f6f9ff;
+  color: var(--ink);
   border-radius: 16px;
 }
 
@@ -36,8 +36,8 @@
   height: 50px;
   flex: 0 0 auto;
   place-items: center;
-  color: #a3c3ff;
-  background: #233a60;
+  color: var(--blue);
+  background: var(--selected);
   border-radius: 12px;
 }
 
@@ -58,7 +58,7 @@
 .report-name h1 {
   font-size: clamp(19px, 2.5vw, 25px);
   line-height: 1.25;
-  color: #f6f9ff;
+  color: var(--ink);
   letter-spacing: -0.025em;
   overflow-wrap: anywhere;
   min-width: 0;
@@ -79,20 +79,20 @@
   content: '';
   width: 3px;
   height: 3px;
-  background: #7e97bc;
+  background: var(--muted);
   border-radius: 50%;
   margin-right: 5px;
 }
 
 .report-actions .secondary {
-  border-color: #49618a;
-  background: #223a60;
-  color: #eaf2ff;
+  border-color: var(--line);
+  background: var(--surface);
+  color: var(--ink);
 }
 
 .report-actions .secondary:hover {
-  background: #2a4571;
-  color: #fff;
+  background: var(--surface-hover);
+  color: var(--blue);
 }
 
 .report-actions .primary[aria-pressed='true'] {
@@ -127,11 +127,11 @@
 }
 
 .report-stats .error-count {
-  color: #ff9da8;
+  color: var(--red);
 }
 
 .report-stats .warning-count {
-  color: #ffc77f;
+  color: var(--amber);
 }
 
 .report-nav {
@@ -141,7 +141,7 @@
   margin: 14px 0 12px;
   padding: 5px;
   border-radius: 11px;
-  background: #fff;
+  background: transparent;
 }
 
 .report-nav button {
@@ -159,7 +159,7 @@
 
 .report-nav button[aria-pressed='true'] {
   background: var(--report-selected);
-  color: #1c4fbc;
+  color: var(--blue);
 }
 
 .report-workspace:focus-visible {
@@ -174,7 +174,7 @@
   gap: 4px;
   padding: 6px;
   min-height: 330px;
-  background: white;
+  background: transparent;
   border-radius: 14px;
   box-shadow: 0 2px 8px #243b6809;
 }
@@ -220,20 +220,20 @@
   justify-items: start;
   gap: 5px 8px;
   text-align: left;
-  background: #f9fbff;
+  background: transparent;
   border-radius: 8px;
   padding: 10px 9px 10px 11px;
-  color: #314461;
+  color: var(--ink);
 }
 
 .record-list-item:hover {
-  background: #edf3ff;
+  background: var(--surface-hover);
 }
 
 .record-list-item[aria-pressed='true'] {
   background: var(--report-selected);
   box-shadow: inset 3px 0 #4c7eee;
-  color: #1d4081;
+  color: var(--ink);
 }
 
 .record-list-meta {
@@ -242,7 +242,7 @@
   gap: 8px;
   flex-wrap: wrap;
   align-items: center;
-  color: #4b607e;
+  color: var(--muted);
   font-size: 12px;
 }
 
@@ -265,7 +265,7 @@
 .record-list-item > svg {
   grid-area: 1 / 2 / span 2;
   align-self: center;
-  color: #6486b6;
+  color: var(--muted);
 }
 
 .record-detail {
@@ -283,24 +283,24 @@
   padding: 3px 8px;
   border-radius: 5px;
   background: var(--report-canvas);
-  color: #425c82;
+  color: var(--ink);
   font-size: 12px;
 }
 
 .record-id {
   font-weight: 650;
-  color: #1d4fae;
+  color: var(--blue);
   background: var(--report-selected);
 }
 
 .report .badge[data-level='错误'] {
-  color: #ad2737;
-  background: #ffebed;
+  color: var(--red);
+  background: var(--error-bg);
 }
 
 .report .badge[data-level='警告'] {
-  color: #905007;
-  background: #fff4e2;
+  color: var(--amber);
+  background: var(--warning-bg);
 }
 
 .record-detail .record-title {
@@ -325,8 +325,8 @@
   margin-top: 16px;
   padding: 13px 15px;
   border-radius: 9px;
-  background: #eaf2ff;
-  color: #244f9e;
+  background: var(--selected);
+  color: var(--blue);
 }
 
 .recommendation > svg {
@@ -340,7 +340,7 @@
 }
 
 .recommendation p {
-  color: #193b73;
+  color: var(--ink);
   max-width: 70ch;
   line-height: 1.7;
 }
@@ -361,13 +361,12 @@
   grid-template-columns: 106px minmax(0, 1fr);
   gap: 8px;
   padding: 9px 11px;
-  background: var(--surface-soft);
-  border-radius: 7px;
+  background: transparent;
 }
 
 .record-facts dt {
   font-weight: 600;
-  color: #475d7d;
+  color: var(--muted);
 }
 
 .record-facts dd {
@@ -389,8 +388,8 @@
 .report-log {
   margin: 14px 0 0;
   border-radius: 9px;
-  background: #17243a;
-  color: #e1edff;
+  background: var(--rail-bg);
+  color: var(--ink);
   overflow: hidden;
 }
 
@@ -401,8 +400,8 @@
   gap: 8px;
   flex-wrap: wrap;
   padding: 8px 13px;
-  background: #223655;
-  color: #d8e7ff;
+  background: var(--surface);
+  color: var(--text);
   font-size: 12px;
 }
 

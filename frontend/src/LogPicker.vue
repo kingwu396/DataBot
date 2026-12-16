@@ -10,17 +10,20 @@ import {
   Check,
   X,
   Play,
-  Info,
+  ScanLine,
   ShieldCheck,
   ShieldAlert,
   LoaderCircle,
 } from '@lucide/vue'
+import PrivacyWarning from './PrivacyWarning.vue'
 const props = defineProps({
   logs: Array,
+  directory: String,
   busy: Boolean,
   loading: Boolean,
   formatSize: Function,
   redact: Boolean,
+  modelDestination: String,
   model: String,
   dirty: Boolean,
   ready: Boolean,
@@ -28,8 +31,7 @@ const props = defineProps({
 const emit = defineEmits(['start', 'refresh', 'settings', 'clear'])
 const source = ref('existing'),
   selected = ref(''),
-  file = ref(null),
-  incremental = ref(false)
+  file = ref(null)
 const expanded = ref(false),
   search = ref(''),
   input = ref(),
@@ -37,7 +39,6 @@ const expanded = ref(false),
   upload = ref(),
   dragging = ref(false)
 const warning = ref(''),
-  help = ref(false),
   index = ref(0),
   list = ref()
 const current = computed(() => props.logs.find((item) => item.name === selected.value))
@@ -51,7 +52,7 @@ watch(
   },
   { immediate: true },
 )
-watch([source, file, incremental, selected], () => {
+watch([source, file, selected], () => {
   emit('clear')
   warning.value = ''
 })
@@ -72,6 +73,11 @@ function choose(item) {
   selected.value = item.name
   close()
 }
+defineExpose({ select(name) {
+  source.value = 'existing'
+  selected.value = name
+  nextTick(() => trigger.value?.focus())
+} })
 function move(direction) {
   index.value = Math.max(0, Math.min(index.value + direction, filtered.value.length - 1))
   list.value?.children[index.value]?.scrollIntoView({ block: 'nearest' })
@@ -95,7 +101,6 @@ function submit() {
   if (source.value === 'upload' && !file.value) return upload.value.click()
   emit('start', {
     filename: selected.value,
-    incremental: incremental.value,
     file: source.value === 'upload' ? file.value : null,
   })
 }
@@ -146,7 +151,7 @@ function submit() {
                 <RefreshCw :class="{ spin: loading }" :size="15" />
               </button>
             </div>
-            <small>predict 目录 · {{ filtered.length }} 份日志</small>
+            <small>{{ directory }} · {{ filtered.length }} 份日志</small>
             <div ref="list" role="listbox" aria-label="现有日志">
               <button
                 v-for="(item, i) in filtered"
@@ -189,30 +194,29 @@ function submit() {
               ? '分析中'
               : dirty || !model
                 ? '配置模型'
-                : incremental && source === 'existing'
+                : source === 'existing'
                   ? '开始巡检'
                   : '开始分析'
           }}
         </button>
       </div>
       <div class="options">
-        <template v-if="source === 'existing'">
-          <label><input type="checkbox" role="switch" v-model="incremental" :disabled="busy" />增量巡检</label>
-          <button class="icon-button" aria-label="增量巡检说明" :aria-expanded="help" @click="help = !help">
-            <Info :size="15" />
+        <span v-if="source === 'existing'" class="inspection-mode"><ScanLine :size="16" />自动增量巡检</span>
+        <span v-else>整份分析 · .log 或 .txt，最大 300 MiB</span>
+        <template v-if="model">
+          <i />
+          <button class="privacy" :class="{ caution: !redact }" @click="$emit('settings')">
+            <component :is="redact ? ShieldCheck : ShieldAlert" :size="16" />{{
+              redact ? '发送前脱敏' : '查看脱敏设置'
+            }}
           </button>
         </template>
-        <span v-else>.log 或 .txt，最大 300 MiB</span>
-        <i />
-        <button class="privacy" :class="{ caution: !redact }" @click="$emit('settings')">
-          <component :is="redact ? ShieldCheck : ShieldAlert" :size="16" />{{
-            redact ? '发送前脱敏' : '未开启脱敏'
-          }}
-        </button>
       </div>
-      <p class="hint" v-if="source === 'existing' && (incremental || help)">
-        首次从头巡检，之后只读新增内容。未完成的范围会在下次重跑。启用自动告警后，符合条件的结果会发送到飞书。
+      <p v-if="source === 'existing'" class="hint">
+        <template v-if="logs.length">首次全量，之后读取新增并重试未完成的范围。开启自动告警后，符合条件的异常会发到飞书。</template>
+        <template v-else>将 .log 文件放入 <code>{{ directory }}</code> 后刷新，或切换至上传文件。</template>
       </p>
+      <PrivacyWarning v-if="model && !redact" :destination="modelDestination" />
       <p class="error" role="alert" v-if="warning">{{ warning }}</p>
       <p class="hint caution" v-if="dirty">模型配置有未保存的修改，请先保存或撤销。</p>
       <p class="hint" v-else-if="ready && !model">首次使用，请先选择模型并保存配置。</p>

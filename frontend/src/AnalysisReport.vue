@@ -1,4 +1,5 @@
 <script setup>
+import { projectUrl } from './project'
 import { computed, nextTick, ref, watch, toRef } from 'vue'
 import {
   ArrowUpRight,
@@ -127,7 +128,7 @@ watch(
   { immediate: true },
 )
 function findingEvidence(id) {
-  return `/api/analyses/${job.value.id}/findings/${id}/evidence`
+  return projectUrl(`/api/analyses/${job.value.id}/findings/${id}/evidence`)
 }
 const active = computed(() => activeStatuses.includes(job.value.status))
 const steps = ['扫描日志', '异常识别', '问题分析', '证据备份']
@@ -184,7 +185,7 @@ const originalAnalysisHtml = computed(() =>
           </div>
         </div>
         <div class="report-actions">
-          <a v-if="evidenceReady" class="secondary" :href="`/api/analyses/${job.id}/evidence`">
+          <a v-if="evidenceReady" class="secondary" :href="projectUrl(`/api/analyses/${job.id}/evidence`)">
             <Download :size="16" />证据 ZIP
           </a>
           <button

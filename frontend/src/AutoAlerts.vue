@@ -1,6 +1,7 @@
 <script setup>
 import { Bell } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import PrivacyWarning from './PrivacyWarning.vue'
 
 const props = defineProps({
   request: { type: Function, required: true },
@@ -134,6 +135,7 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
           </div>
           <label class="redact-choice"><input v-model="draft.redact" type="checkbox">发送到飞书前脱敏</label>
           <label class="redact-choice"><input v-model="draft.enabled" type="checkbox">启用自动发送</label>
+          <PrivacyWarning v-if="!draft.redact" destination="飞书接收方" notification />
           <button class="primary" type="submit" :disabled="draft.enabled && !target">保存告警设置</button>
         </fieldset>
         <p v-if="state.next_digest_at" class="hint">下次提示摘要：{{ formatTime(state.next_digest_at) }}，有新提示时发送。</p>
@@ -193,21 +195,21 @@ fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
 .alert-records { min-width: 0; background: var(--surface-soft); border-radius: 11px; padding: 14px; }
 .alert-tabs, .alert-actions, .delivery-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .alert-tabs { gap: 6px; }
-.alert-tabs button:not([aria-pressed="true"]):hover { background: #fff; }
+.alert-tabs button:not([aria-pressed="true"]):hover { background: var(--surface); }
 .alert-list { display: grid; gap: 8px; list-style: none; padding: 0; margin: 10px 0 0; }
 .alert-records .alert-list { max-height: 420px; overflow-y: auto; padding: 4px; margin-inline: -4px; }
 .alert-list li { padding: 12px 14px; background: var(--surface-soft); border-radius: 9px; overflow-wrap: anywhere; }
-.alert-records .alert-list li { background: #fff; }
+.alert-records .alert-list li { background: var(--surface); }
 .alert-list p { margin-block: 6px; font-size: 13px; }
-.alert-caption { display: flex; flex-wrap: wrap; gap: 8px; color: #536782; font-size: 12px; margin-bottom: 5px; }
-.alert-level { font-weight: 650; color: #315cc8; }
-.alert-level[data-level="严重"] { color: #a62c38; }
-.alert-level[data-level="一般"] { color: #835300; }
-.evidence-link { border: 0; background: transparent; padding: 4px 0; color: #315cc8; text-decoration: underline; }
+.alert-caption { display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 12px; margin-bottom: 5px; }
+.alert-level { font-weight: 650; color: var(--blue); }
+.alert-level[data-level="严重"] { color: var(--red); }
+.alert-level[data-level="一般"] { color: var(--amber); }
+.evidence-link { border: 0; background: transparent; padding: 4px 0; color: var(--blue); text-decoration: underline; }
 .alert-history { margin-top: 18px; }
 .alert-history summary { font-weight: 650; }
-.delivery-row span { color: #536782; font-size: 13px; }
-button:focus-visible { outline: 2px solid #315cc8; outline-offset: 3px; }
+.delivery-row span { color: var(--muted); font-size: 13px; }
+button:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
 @media (max-width: 760px) {
   .alert-layout { grid-template-columns: minmax(0, 1fr); gap: 14px; }
 }

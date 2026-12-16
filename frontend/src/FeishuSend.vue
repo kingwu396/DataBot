@@ -1,5 +1,6 @@
 <script setup>
 import { ref, watch } from 'vue'
+import PrivacyWarning from './PrivacyWarning.vue'
 
 const props = defineProps({ jobId: {type:String, required:true}, request: {type:Function, required:true}, settingsVersion:Number })
 const url = `/api/analyses/${props.jobId}/feishu`
@@ -92,7 +93,7 @@ async function send() {
       <p v-if="preview" class="target">发送目标 <strong>{{ preview.group || '尚未配置' }}</strong></p>
       <p v-if="preview && !preview.configured" class="hint">新增<a href="#feishu-settings">飞书机器人配置</a>后即可发送。</p>
       <label class="redact-choice"><input type="checkbox" v-model="redact" :disabled="sending || loadingProfiles">发送前脱敏</label>
-      <p v-if="!redact" class="hint">已关闭脱敏。请确认预览里可以发送的内容。</p>
+      <PrivacyWarning v-if="!redact" destination="飞书接收方" notification />
       <p v-if="preparing || loadingProfiles" class="hint" role="status">{{ preparing ? '正在生成预览…' : '正在读取发送配置…' }}</p>
       <p v-else-if="preview?.configured && !preview.messages.length" class="hint">当前没有符合发送条件的告警。</p>
       <div v-if="preview" class="message-previews" aria-label="飞书消息预览">
@@ -121,13 +122,13 @@ async function send() {
 <style scoped>
 .preview-body { padding: 12px 0 4px; }
 .target-select { margin-bottom: 12px; }
-.target { margin: 0; font-size: 13px; color: #536782; }
-.target strong { margin-left: 8px; color: #17243b; }
+.target { margin: 0; font-size: 13px; color: var(--muted); }
+.target strong { margin-left: 8px; color: var(--ink); }
 .preview-body .redact-choice { margin: 12px 0; }
 .message-previews { max-height: 28rem; overflow: auto; }
 .message-preview { font: inherit; font-size: 13px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .send-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-.refresh-action { border: 0; background: transparent; color: #315cc8; padding: 8px 4px; font-size: 13px; }
+.refresh-action { border: 0; background: transparent; color: var(--blue); padding: 8px 4px; font-size: 13px; }
 .refresh-action:disabled { opacity: .5; }
 .delivery-history ul { padding-left: 20px; font-size: 13px; }
 .delivery-history li { margin: 8px 0; }

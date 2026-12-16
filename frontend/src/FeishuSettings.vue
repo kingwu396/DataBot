@@ -2,7 +2,7 @@
 import { Send } from '@lucide/vue'
 import { computed, onMounted, ref } from 'vue'
 
-const props = defineProps({ request: {type:Function, required:true} })
+const props = defineProps({ projectName: String, request: {type:Function, required:true} })
 const emit = defineEmits(['saved'])
 const profiles = ref(null), editor = ref(null), restoreTarget = ref(null)
 const message = ref(''), error = ref(''), saving = ref(false), confirmingEdit = ref(false)
@@ -22,7 +22,7 @@ async function load() {
 
 function begin(profile = null) {
   error.value = ''; message.value = ''; confirmingEdit.value = false
-  const draft = {name:profile?.name || '', project:profile?.project || 'DataBot', group:profile?.group || '',
+  const draft = {name:profile?.name || '', project:profile?.project || props.projectName || 'DataBot', group:profile?.group || '',
     kind:profile?.kind || 'webhook', webhook:'', signing_secret:'', clear_signing_secret:false,
     app_id:profile?.app_id || '', chat_id:profile?.chat_id || '', app_secret:''}
   editor.value = {profile, draft}
@@ -87,7 +87,7 @@ onMounted(load)
         <p class="hint">每份配置对应一个发送目标。发送前在分析结果里选择目标。</p>
         <button class="primary" type="button" :disabled="!!editor || !!restoreTarget" @click="begin()">新增配置</button>
       </div>
-      <p v-if="!profiles.length" class="hint">先新增测试群的机器人配置。</p>
+      <div v-if="!profiles.length && !editor" class="empty"><Send :size="32"/><strong>还没有发送目标</strong>支持群 Webhook 和企业自建应用机器人</div>
       <ul v-else class="profile-list" aria-label="已保存的飞书配置">
         <li v-for="profile in profiles" :key="profile.id">
           <div class="profile-meta">
@@ -153,7 +153,7 @@ onMounted(load)
 
 <style scoped>
 .feishu-config { margin: 0 0 20px; }
-small { font-weight: 400; color: #536782; }
+small { font-weight: 400; color: var(--muted); }
 .profile-body { padding-top: 14px; }
 .profile-toolbar, .profile-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .profile-list { display: grid; gap: 8px; margin: 12px 0 0; padding-left: 0; list-style: none; }

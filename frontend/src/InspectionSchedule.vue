@@ -1,8 +1,16 @@
 <script setup>
 import { CalendarClock } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import PrivacyWarning from './PrivacyWarning.vue'
 
-const props = defineProps({ logs: Array, request: Function, busy: Boolean, modelUnsaved: Boolean })
+const props = defineProps({
+  logs: Array,
+  request: Function,
+  busy: Boolean,
+  modelUnsaved: Boolean,
+  modelRedactionOff: Boolean,
+  modelDestination: String,
+})
 const emit = defineEmits(['update', 'open-result', 'run-changed'])
 const plan = ref(null)
 const draft = ref(null)
@@ -83,7 +91,7 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
 <template>
   <section class="panel schedule-panel" aria-labelledby="schedule-heading">
     <div class="section-title">
-      <h2 id="schedule-heading"><CalendarClock />定时巡检</h2>
+      <h2 id="schedule-heading"><CalendarClock />每日计划</h2>
       <p v-if="plan">{{ plan.enabled ? '已启用' : '已暂停' }}</p>
     </div>
     <p v-if="error" class="error" role="status">{{ error }}</p>
@@ -104,8 +112,14 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
               <input id="scheduled-time" v-model="draft.run_time" type="time" required>
             </div>
           </div>
+          <div class="timeline" aria-label="选择每日整点时间">
+            <button type="button" v-for="hour in 24" :key="hour" :title="String(hour-1).padStart(2,'0')+':00'" :aria-label="'每天 '+(hour-1)+' 点'" :aria-pressed="Number(draft.run_time?.split(':')[0])===hour-1" @click="draft.run_time=String(hour-1).padStart(2,'0')+':00'">
+              <span v-if="(hour-1)%4===0">{{String(hour-1).padStart(2,'0')}}</span>
+            </button>
+          </div>
           <label class="redact-choice"><input v-model="draft.enabled" type="checkbox">启用每日巡检</label>
-          <p class="hint">按本轮新增内容自动选择分析方式，使用已保存的模型和脱敏设置。关掉网页后仍可运行，后端重启后会补跑一次错过的巡检。</p>
+          <p class="hint">仅检查新增内容，使用当前项目的模型和脱敏设置。重启后补跑一次错过的巡检。</p>
+          <PrivacyWarning v-if="modelRedactionOff && (plan.enabled || draft.enabled)" :destination="modelDestination" />
           <button class="primary" type="submit">{{ saving ? '保存中…' : '保存巡检设置' }}</button>
         </fieldset>
         <p v-if="message" :class="saveFailed ? 'error' : 'notice'" :role="saveFailed ? 'alert' : 'status'">{{ message }}</p>
@@ -130,13 +144,18 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
 .schedule-layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 24px; }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .schedule-fields { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 12px; }
-input[type="time"] { width: 100%; min-height: 42px; padding: 8px 12px; border: 1px solid #ccd7e6; border-radius: 8px; color: #273950; background: #fff; font-size: 13px; }
+input[type="time"] { width: 100%; min-height: 42px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: var(--surface); font-size: 13px; }
 .schedule-status { overflow-wrap: anywhere; }
 dl { margin: 0; }
-dt { color: #536782; font-size: 13px; margin-bottom: 6px; }
+dt { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
 dd { margin: 0 0 16px; font-weight: 600; }
 dd:last-child { margin-bottom: 0; }
 @media (max-width: 760px) {
   .schedule-layout, .schedule-fields { grid-template-columns: 1fr; }
 }
+.timeline { display:grid; grid-template-columns:repeat(24,1fr); gap:4px; margin:28px 4px 38px; }
+.timeline button {position:relative; height:30px; border-radius:3px; background:var(--track); }
+.timeline button:hover {background:var(--blue)}
+.timeline button[aria-pressed=true] {background:var(--chart-middle); box-shadow:0 0 14px #548aff44}
+.timeline span {position:absolute;top:34px; font-size:11px; color:var(--muted)}
 </style>

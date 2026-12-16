@@ -16,16 +16,18 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Event, Lock
 from typing import Annotated
 from uuid import uuid4
+from weakref import WeakValueDictionary
 from zipfile import BadZipFile, ZipFile
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from analysis_cancel import AnalysisCancelled, check_cancelled, stop_event
 import alerts
 import daily_backup
 import feishu
 import feishu_profiles
+import projects
 from evidence import ERROR_LEVELS, LEVEL
 from evidence_backup import backup_evidence
 from incremental import Snapshot, check_time, original_coordinates, snapshot, verify
@@ -54,14 +56,30 @@ CANCELLED_MESSAGE = '用户停止了分析'
 analysis_events = {}
 analysis_events_lock = Lock()
 
+
+def data_dir():
+    return projects.directory(DATA_DIR, projects.current.get())
+
+
+def log_dir():
+    folder = LOG_DIR if projects.current.get() == projects.DEFAULT else data_dir() / 'logs'
+    if folder.is_symlink():
+        raise HTTPException(400, '日志目录不能使用符号链接')
+    return folder
+
+
+def secret_path():
+    return SECRET_PATH if projects.current.get() == projects.DEFAULT else data_dir() / 'model_api_key'
+
+
 def connect():
-    connection = sqlite3.connect(DB_PATH, timeout=10)
+    path = DB_PATH if projects.current.get() == projects.DEFAULT else data_dir() / 'databot.sqlite3'
+    connection = sqlite3.connect(path, timeout=10)
     connection.row_factory = sqlite3.Row
     return connection
 
 
-@asynccontextmanager
-async def lifespan(_app):
+def initialize_workspace():
     with connect() as db:
         db.execute("""CREATE TABLE IF NOT EXISTS analyses (
             id TEXT PRIMARY KEY, filename TEXT NOT NULL, status TEXT NOT NULL,
@@ -96,11 +114,27 @@ async def lifespan(_app):
     profile = load_settings()['profiles']['openai']
     if profile['model'] and profile['base_url']:
         try:
-            migrate_key(SECRET_PATH, validate_base_url(profile['base_url']))
+            migrate_key(secret_path(), validate_base_url(profile['base_url']))
         except (OSError, ValueError):
             LOGGER.warning('无法迁移已保存的 API 密钥，请核对模型地址并重新保存密钥。')
+    daily_backup.cleanup(connect, data_dir())
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    with connect() as db:
+        projects.initialize(db)
+    for row in projects.catalogue(DB_PATH):
+        with projects.scope(row['id']):
+            if row['id'] == projects.DEFAULT:
+                await asyncio.to_thread(initialize_workspace)
+            else:
+                try:
+                    if (data_dir() / 'databot.sqlite3').is_file():
+                        await asyncio.to_thread(initialize_workspace)
+                except (HTTPException, OSError, sqlite3.Error):
+                    LOGGER.exception('无法初始化项目 %s', row['id'])
     stop = asyncio.Event()
-    await asyncio.to_thread(daily_backup.cleanup, connect, DATA_DIR)
     schedulers = [asyncio.create_task(schedule_loop(stop, action))
                   for action in (run_due_inspection, run_due_backup, run_due_alerts)]
     try:
@@ -111,6 +145,108 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="DataBot 本地日志分析 Demo", lifespan=lifespan)
+
+
+# Only registered IDs can select storage. The catalogue itself always uses the original database.
+project_locks = WeakValueDictionary()
+
+
+@app.middleware('http')
+async def select_project(request, call_next):
+    path = request.url.path
+    catalogue = path == '/api/projects' or path.startswith('/api/projects/')
+    project_id = projects.DEFAULT if catalogue else request.query_params.get('project', projects.DEFAULT)
+    mutation = request.method not in ('GET', 'HEAD', 'OPTIONS')
+
+    async def dispatch():
+        try:
+            if project_id != projects.DEFAULT:
+                project = await asyncio.to_thread(projects.lookup, DB_PATH, project_id)
+                if mutation and project['archived']:
+                    raise HTTPException(409, '项目已归档，请先恢复项目')
+                if not (projects.directory(DATA_DIR, project_id) / 'databot.sqlite3').is_file():
+                    raise HTTPException(409, '找不到项目数据库，请检查本机目录')
+        except HTTPException as exc:
+            return JSONResponse({'detail': exc.detail}, status_code=exc.status_code)
+        with projects.scope(project_id):
+            return await call_next(request)
+
+    # Prevent a settings save or job submission from racing the archive check.
+    if mutation and (project_id != projects.DEFAULT or catalogue):
+        lock_id = path.split('/')[3] if path.startswith('/api/projects/') else project_id
+        async with project_locks.setdefault(lock_id, asyncio.Lock()):
+            return await dispatch()
+    return await dispatch()
+
+
+@app.get('/api/projects')
+def list_projects():
+    rows = projects.catalogue(DB_PATH)
+    for row in rows:
+        row.update(projects.paths(row['id']))
+        row['archived'] = bool(row['archived'])
+        with projects.scope(row['id']):
+            try:
+                if row['id'] != projects.DEFAULT and not (data_dir() / 'databot.sqlite3').is_file():
+                    raise OSError
+                with connect() as db:
+                    row.update(projects.summary(db))
+                row['log_count'] = sum(1 for _ in log_files())
+            except (HTTPException, OSError, sqlite3.Error):
+                row['unavailable'] = True
+    return rows
+
+
+@app.post('/api/projects', status_code=201)
+def create_project(request: projects.Create):
+    folder = projects.directory(DATA_DIR, request.id)
+    if request.id == projects.DEFAULT or folder.exists():
+        raise HTTPException(409, '项目标识或目录已经存在，请更换标识')
+    try:
+        with connect() as db:
+            db.execute('INSERT INTO projects (id,name,owner) VALUES (?,?,?)', (request.id, request.name, request.owner))
+            folder.mkdir(parents=True, mode=0o700)
+            (folder / 'logs').mkdir(mode=0o700)
+            (folder / 'raw').mkdir(mode=0o700)
+            with projects.scope(request.id):
+                initialize_workspace()
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, '项目名称或标识已存在') from None
+    except OSError:
+        raise HTTPException(409, '无法创建项目目录，请检查标识和目录权限') from None
+    return request.model_dump()
+
+
+@app.put('/api/projects/{project_id}')
+def edit_project(project_id: str, request: projects.Details):
+    try:
+        with connect() as db:
+            if not db.execute('UPDATE projects SET name=?, owner=? WHERE id=?',
+                              (request.name, request.owner, project_id)).rowcount:
+                raise HTTPException(404, '找不到该项目')
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, '项目名称已存在') from None
+    return {'id': project_id, **request.model_dump()}
+
+
+class ArchiveProject(BaseModel):
+    archived: bool
+
+
+@app.put('/api/projects/{project_id}/archive')
+def archive_project(project_id: str, request: ArchiveProject):
+    if project_id == projects.DEFAULT:
+        raise HTTPException(409, '默认项目不能归档')
+    projects.lookup(DB_PATH, project_id)
+    with projects.scope(project_id):
+        if not (data_dir() / 'databot.sqlite3').is_file():
+            raise HTTPException(409, '项目数据库不可用')
+        if request.archived:
+            with connect() as db:
+                projects.check_idle(db)
+    with connect() as db:
+        db.execute('UPDATE projects SET archived=? WHERE id=?', (request.archived, project_id))
+    return {'archived': request.archived}
 
 
 def update(job_id, **fields):
@@ -254,7 +390,7 @@ def process(job_id, path, delete_after, config, inspection=None):
         observations = BusinessObservations()
         result = scan_log(path, deadline, observations)
         check_cancelled()
-        config = {**config, 'alert_hints': (DATA_DIR / 'feishu_webhook.json').is_file(),
+        config = {**config, 'alert_hints': (data_dir() / 'feishu_webhook.json').is_file(),
                   'business_findings': observations.findings(redact_sample if config['redact'] else str),
                   'related_lines': observations.related_lines()}
         result['scan_elapsed'] = round(time.monotonic() - start, 2)
@@ -278,7 +414,7 @@ def process(job_id, path, delete_after, config, inspection=None):
             # Small groups keep all records in the preview, so indexing cannot save input.
             mode = 'raw'
         if mode in ('summary', 'auto'):
-            with TemporaryDirectory(dir=DATA_DIR, prefix='summary_') as directory:
+            with TemporaryDirectory(dir=data_dir(), prefix='summary_') as directory:
                 agents = run_summary(path, {**config, 'mode': mode}, report, start,
                                      Path(directory) / 'index', report_local, deadline=deadline)
         else:
@@ -294,7 +430,7 @@ def process(job_id, path, delete_after, config, inspection=None):
                         for item in segment.get('excluded_findings', []) if item.get('review_records'))
         findings.extend(item for item in agents['recognition']['findings'] if item.get('business_observation'))
         source_range = {**window.details(inspection.snapshot.retry), 'filename': inspection.source.name} if window else None
-        backup = backup_evidence(path, DATA_DIR / 'evidence' / f'{job_id}.zip', findings, deadline, identity,
+        backup = backup_evidence(path, data_dir() / 'evidence' / f'{job_id}.zip', findings, deadline, identity,
                                  source_range=source_range)
         if any(item['lines'] for item in findings) and not (
             backup.get('status') == 'completed' and backup.get('records', 0) > 0
@@ -382,7 +518,7 @@ def inspect_file(job_id, path, config):
         if not row:
             raise RuntimeError('巡检任务已中断')
         state = json.loads(row['state'])
-        with TemporaryDirectory(dir=DATA_DIR, prefix='inspection_') as directory:
+        with TemporaryDirectory(dir=data_dir(), prefix='inspection_') as directory:
             local_path = Path(directory) / 'range.log'
             selected = snapshot(path, local_path, state, deadline)
             window = selected.window
@@ -416,7 +552,7 @@ def inspect_file(job_id, path, config):
 class AnalyzeRequest(BaseModel):
     filename: str
     mode: AnalysisMode = 'auto'
-    incremental: bool = False
+    incremental: bool = True
 
 
 class DeleteAnalysesRequest(BaseModel):
@@ -482,7 +618,7 @@ def task_settings():
         raise HTTPException(400, '请先保存模型配置')
     if provider == 'openai':
         try:
-            config['api_key'] = key_for_url(SECRET_PATH, validate_base_url(config['base_url']))
+            config['api_key'] = key_for_url(secret_path(), validate_base_url(config['base_url']))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
     return config
@@ -490,7 +626,7 @@ def task_settings():
 
 def public_settings(config):
     url = config['profiles']['openai']['base_url'].rstrip('/')
-    return {**config, 'has_api_key': bool(key_for_url(SECRET_PATH, url))}
+    return {**config, 'has_api_key': bool(key_for_url(secret_path(), url))}
 
 
 @app.get('/api/settings')
@@ -518,9 +654,9 @@ def save_settings(settings: ModelSettings):
     if settings.api_key and not remote_url:
         raise HTTPException(400, '请先填写远程服务地址，再保存 API 密钥')
     if settings.api_key:
-        store_key(SECRET_PATH, remote_url, settings.api_key)
+        store_key(secret_path(), remote_url, settings.api_key)
     elif settings.clear_api_key:
-        SECRET_PATH.unlink(missing_ok=True)
+        secret_path().unlink(missing_ok=True)
     with connect() as db:
         db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('model',?)", (json.dumps(config),))
     return public_settings(config)
@@ -544,22 +680,34 @@ async def get_available_models(request: ModelsRequest):
         base_url = validate_base_url(request.base_url.strip())
         api_key = request.api_key or ''
         if request.provider == 'openai' and not api_key:
-            api_key = key_for_url(SECRET_PATH, base_url)
+            api_key = key_for_url(secret_path(), base_url)
         models = await asyncio.to_thread(list_models, request.provider, base_url, api_key)
         return {'models': models}
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from None
 
 
+def log_files():
+    for path in log_dir().glob("*.log"):
+        if not path.is_symlink() and path.is_file():
+            yield path
+
+
 @app.get("/api/logs")
 def list_logs():
-    return [{"name": p.name, "size": p.stat().st_size} for p in sorted(LOG_DIR.glob("*.log"), reverse=True)
-            if p.is_file() and not p.is_symlink()]
+    files = []
+    for path in sorted(log_files(), reverse=True):
+        try:
+            files.append({"name": path.name, "size": path.stat().st_size})
+        except FileNotFoundError:
+            continue  # A rotating log may disappear between listing and stat.
+    return files
 
 
 def log_path(name):
-    path = LOG_DIR / name
-    if Path(name).name != name or not name.endswith('.log') or path.is_symlink() or not path.is_file() or path.resolve().parent != LOG_DIR.resolve():
+    directory = log_dir()
+    path = directory / name
+    if Path(name).name != name or not name.endswith('.log') or path.is_symlink() or not path.is_file() or path.resolve().parent != directory.resolve():
         raise HTTPException(400, '日志文件不存在或不允许访问')
     return path
 
@@ -629,26 +777,40 @@ def run_due_inspection():
 
 
 async def schedule_loop(stop, action):
+    async def run(project_id):
+        with projects.scope(project_id):
+            try:
+                if project_id == projects.DEFAULT or (data_dir() / 'databot.sqlite3').is_file():
+                    await asyncio.to_thread(action)
+            except Exception:
+                LOGGER.exception('项目 %s 调度失败：%s', project_id, action.__name__)
+
+    # A slow model call in one workspace must not delay the others.
+    running = {}
     while not stop.is_set():
         try:
-            await asyncio.to_thread(action)
-        except Exception:
-            LOGGER.exception('后台任务调度失败：%s', action.__name__)
+            for project in await asyncio.to_thread(projects.catalogue, DB_PATH, active_only=True):
+                key = project['id']
+                if key not in running or running[key].done():
+                    running[key] = asyncio.create_task(run(key))
+        except sqlite3.Error:
+            LOGGER.exception('读取项目列表失败')
         try:
             await asyncio.wait_for(stop.wait(), timeout=SCHEDULE_POLL_SECONDS)
         except TimeoutError:
             pass
+    await asyncio.gather(*running.values())
 
 
 def run_due_backup():
     with connect() as db:
         work = daily_backup.claim(db, time.time())
     if work:
-        daily_backup.run(connect, DATA_DIR, *work)
+        daily_backup.run(connect, data_dir(), *work)
 
 
 def run_due_alerts():
-    alerts.run(connect, DATA_DIR / 'feishu_webhook.json', time.time())
+    alerts.run(connect, data_dir() / 'feishu_webhook.json', time.time())
 
 
 @app.get('/api/daily-backups')
@@ -681,7 +843,7 @@ def download_daily_backup(job_id: str):
         row = db.execute("SELECT month FROM daily_backups WHERE id=? AND archive_state='retained'", (job_id,)).fetchone()
     if row:
         try:
-            archive = daily_backup.archive_path(DATA_DIR, row['month'], job_id)
+            archive = daily_backup.archive_path(data_dir(), row['month'], job_id)
         except (OSError, RuntimeError):
             raise HTTPException(404, '无法访问日常备份目录') from None
         if archive.is_file() and not archive.is_symlink():
@@ -710,7 +872,7 @@ async def upload(file: UploadFile = File(...), mode: Annotated[AnalysisMode, For
     size = 0
     temp_path = None
     try:
-        with NamedTemporaryFile(dir=DATA_DIR, prefix="upload_", delete=False) as temp:
+        with NamedTemporaryFile(dir=data_dir(), prefix="upload_", delete=False) as temp:
             temp_path = Path(temp.name)
             while chunk := await file.read(1024 * 1024):
                 size += len(chunk)
@@ -800,7 +962,7 @@ def stop_analysis(job_id: str):
 def download_evidence(job_id: str):
     row = get_analysis(job_id)
     backup = (row['result'] or {}).get('evidence_backup', {})
-    path = DATA_DIR / 'evidence' / f'{row["id"]}.zip'
+    path = data_dir() / 'evidence' / f'{row["id"]}.zip'
     if backup.get('status') != 'completed' or not path.is_file():
         raise HTTPException(404, '该记录没有已完成的证据备份')
     return FileResponse(path, media_type='application/zip', filename=f'databot-evidence-{job_id}.zip')
@@ -812,7 +974,7 @@ def download_finding_evidence(job_id: str, finding_id: str):
     result = row['result'] or {}
     findings = (result.get('agents') or {}).get('recognition', {}).get('findings', [])
     finding = next((item for item in findings if item.get('id') == finding_id and item.get('evidence_verified')), None)
-    path = DATA_DIR / 'evidence' / f'{row["id"]}.zip'
+    path = data_dir() / 'evidence' / f'{row["id"]}.zip'
     if not finding or (result.get('evidence_backup') or {}).get('status') != 'completed' or not path.is_file():
         raise HTTPException(404, '该异常的证据不存在或已删除')
     try:
@@ -840,7 +1002,7 @@ def get_feishu_settings():
 
 def feishu_settings_operation(action, *args):
     try:
-        return action(DATA_DIR / 'feishu_webhook.json', *args)
+        return action(data_dir() / 'feishu_webhook.json', *args)
     except feishu_profiles.ProfileMissing as exc:
         raise HTTPException(404, str(exc)) from None
     except feishu_profiles.ProfileConflict as exc:
@@ -872,7 +1034,7 @@ def prepare_feishu_preview(job_id, request):
         raise HTTPException(409, '该结果已归档，可从原链接查看')
     settings = feishu_settings_operation(feishu_profiles.eligible_profile, request.profile_id)
     try:
-        messages = alerts.manual_messages(row, settings['project'], request.redact, DATA_DIR / 'evidence')
+        messages = alerts.manual_messages(row, settings['project'], request.redact, data_dir() / 'evidence')
         return settings, feishu.preview(job_id, settings, request.redact, messages)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
@@ -928,7 +1090,7 @@ class RecoveryRequest(BaseModel):
 def get_alerts():
     with connect() as db:
         config = alerts.settings(db)
-        profile = alerts.read_profile(DATA_DIR / 'feishu_webhook.json', config['profile_id'])
+        profile = alerts.read_profile(data_dir() / 'feishu_webhook.json', config['profile_id'])
         return alerts.view(db, profile)
 
 

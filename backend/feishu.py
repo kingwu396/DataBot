@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+import projects
 from model_agents import RejectRedirect, redact
 
 WEBHOOK = re.compile(r'https://open\.feishu\.cn/open-apis/bot/v2/hook/[A-Za-z0-9_-]{12,128}')
@@ -30,7 +31,9 @@ ERRORS = {
 
 def result_link(job_id, finding_id):
     if re.fullmatch(r'[0-9a-f]{32}', str(job_id)) and re.fullmatch(r'F[0-9]+', str(finding_id)):
-        return f'http://127.0.0.1:5173/?analysis={job_id}&finding={finding_id}'
+        project = projects.current.get()
+        suffix = '' if project == projects.DEFAULT else f'&project={project}'
+        return f'http://127.0.0.1:5173/?analysis={job_id}&finding={finding_id}{suffix}'
     return ''
 
 

@@ -27,6 +27,7 @@ const rows = computed(() =>
 const removable = computed(() => rows.value.filter((item) => groupOf(item) !== 'active').map((item) => item.id))
 watch([tab, query], () => (selected.value = []))
 watch(removable, (ids) => (selected.value = selected.value.filter((id) => ids.includes(id))))
+defineExpose({filter(key) { tab.value = key; query.value = '' }})
 function findings(item) {
   if (item.result?.inspection?.no_new_data) return '无新增'
   const count = item.result?.agents?.recognition?.findings?.length

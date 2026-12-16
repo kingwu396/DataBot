@@ -63,6 +63,29 @@ class IncrementalTests(unittest.TestCase):
             row = db.execute('SELECT state FROM inspection_checkpoints WHERE filename=?', (self.path.name,)).fetchone()
         return json.loads(row['state'])
 
+    def test_analyze_defaults_to_incremental_when_the_request_omits_the_option(self):
+        async def submit():
+            response = await main.analyze(main.AnalyzeRequest(filename=self.path.name))
+            running = asyncio.all_tasks() - {asyncio.current_task()}
+            await asyncio.gather(*running)
+            return main.get_analysis(response['id'])
+
+        self.path.write_bytes(line('initial-record'))
+        with patch.object(main, 'LOG_DIR', self.root), patch.object(main, 'task_settings', return_value=self.config):
+            first = asyncio.run(submit())
+            self.assertEqual(first['status'], 'completed', first['error'])
+            self.assertEqual(first['result']['inspection']['first_line'], 1)
+            self.recognized.clear()
+            unchanged = asyncio.run(submit())
+            self.assertTrue(unchanged['result']['inspection']['no_new_data'])
+            self.assertEqual(self.recognized, [])
+            self.append(line('appended-record'))
+            second = asyncio.run(submit())
+            self.assertEqual(second['status'], 'completed', second['error'])
+            self.assertEqual(second['result']['inspection']['first_line'], 2)
+            self.assertTrue(any('appended-record' in item for item in self.recognized))
+            self.assertFalse(any('initial-record' in item for item in self.recognized))
+
     def test_auto_selects_once_per_window_and_does_not_resend_the_whole_log(self):
         self.config.pop('mode')
         self.path.write_bytes(line('repeated') * 500)
