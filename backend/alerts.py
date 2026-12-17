@@ -213,6 +213,8 @@ def fingerprint(item):
 
 
 def impact_basis(issue, item, evidence):
+    if item.get('severity') == '严重' and item.get('impact_quote'):
+        return item['impact_quote']
     for quote in (issue.get('impact_quote'), item.get('impact_quote')):
         if basis := impact_record(quote, evidence):
             return basis
@@ -236,6 +238,7 @@ def candidates(result, should_redact):
         evidence = item.get('evidence', '')
         expected_kind = '普通提示' if severity == '提示' else '明确错误'
         if (severity not in LEVELS or item['kind'] != expected_kind or not item.get('evidence_verified')
+                or item.get('zero_failure_count')
                 or not re.fullmatch(r'F\d+', item['id'])):
             continue
         if item.get('review_status') == '待确认' and not (

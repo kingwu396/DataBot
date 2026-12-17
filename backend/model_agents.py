@@ -263,7 +263,7 @@ def batch_cutoff(recognition_deadline):
     return recognition_deadline - min(45, available * 0.15)
 
 
-SEVERITY_RULES = """明确错误默认一般。原文明示关键任务整体失败、全部业务结果未产出或进程异常中断才判严重。单项失败、日志级别、重试耗尽、否定、假设和模拟情形不能单独证明严重影响。
+SEVERITY_RULES = """明确错误默认一般。原文明示关键任务整体失败、全部业务结果未产出或进程异常中断才判严重。单项失败、日志级别、重试耗尽、否定、假设和模拟情形不能单独证明严重影响。失败计数为零、接近失败阈值不表示故障已发生；已明确的故障影响不因原因待确认而改变。
 impact_type 选关键任务失败、全部无产出、进程中断、局部或不明。impact_quote 从该项原文逐字引用能证明影响范围的连续片段，保留否定和限定词。无依据时选不明，引用留空。"""
 IDENTIFY_ORDER = """按三层逐项检查。先找明确故障、堆栈与业务失败，再看 WARNING、INFO 的任务起止、重试、状态变化和数量差异，最后检查常规记录里的反例。不同对象和任务的少见变化单独引用。
 只比较同一任务同一口径的数量。读取或预计数能由写出或完成数加正常过滤、跳过数解释时，不报缺失。无解释的差额只提示核对，不能认定丢失。任务、影响对象不明时写未知，不按记录数推算对象数。
@@ -450,6 +450,7 @@ def run_raw(path, config, status_callback, deadline):
     next_line = 1
     next_offset = 0
     previous_event = None
+    starts_at_line = True
     configuration_failed = threading.Event()
     stopped_reason = None
     review = None
@@ -499,8 +500,11 @@ def run_raw(path, config, status_callback, deadline):
 
         def result(error):
             findings = []
+            event_refs = {}
+            for ref, row in references.items():
+                event_refs.setdefault(row['event_id'], []).append(ref)
             for item in accepted:
-                finding = resolve_finding(item, references, segment['number'])
+                finding = resolve_finding(item, references, segment['number'], event_refs=event_refs)
                 source_headers = {'B' + event[1:] for event in finding['event_ids']}
                 keys = (task_key(originals.get(header, {}).get('text', '')) for header in source_headers)
                 ground_recognition(finding, item, references, keys)
@@ -577,6 +581,19 @@ def run_raw(path, config, status_callback, deadline):
                         stopped_reason = '日志读取中断或文件发生变化，剩余内容未识别'
                         break
                     _, references, previous_event = number_lines(chunk, next_offset, next_line, previous_event)
+                    if not starts_at_line:
+                        references[next(iter(references))]['complete_line'] = False
+                    starts_at_line = chunk.endswith(b'\n')
+                    if next_offset + len(chunk) < size:
+                        last_row = references[next(reversed(references))]
+                        if not starts_at_line:
+                            last_row['complete_line'] = False
+                        # A zero-count header at a chunk edge can still have
+                        # error details in the next chunk. Don't suppress it.
+                        if not starts_at_line or not evidence.START.match(source.peek(64)[:64].decode('utf-8', errors='replace')):
+                            header = references.get('B' + last_row['event_id'][1:])
+                            if header is not None:
+                                header['continues'] = True
                     counts.observe(references)
                     segment = {'number': len(segments) + 1, 'start_byte': next_offset,
                                'end_byte': next_offset + len(chunk), 'start_line': next_line,

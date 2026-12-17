@@ -238,6 +238,15 @@ const originalAnalysisHtml = computed(() =>
         {{ evidenceReady ? '可下载证据 ZIP 查看原文。' : '证据尚未备份，请保留源文件。' }}
       </template>
     </p>
+    <details v-if="!active && result?.independent_audit?.format_issues" class="result-details">
+      <summary>{{ result.independent_audit.format_issues }} 处原文无法核对，巡检位置已保留</summary>
+      <ul>
+        <li v-for="example in result.independent_audit.examples" :key="example.line">
+          原文第 {{ example.line }} 行 · {{ example.reason }}
+        </li>
+      </ul>
+      <p class="hint">{{ evidenceReady ? '证据 ZIP 保留了对应原文。' : '请保留日志源文件供重试。' }}</p>
+    </details>
     <p v-if="job?.archived" class="hint">这条结果已从最近分析移出，可通过原链接查看和下载证据。</p>
     <div v-if="job?.result?.inspection" class="hint">
       <p v-if="job.result.inspection.reset_reason">

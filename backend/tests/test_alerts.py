@@ -212,7 +212,8 @@ class AlertTests(AlertTestSupport, unittest.TestCase):
                 return fake_model(config, system, user, timeout)
 
             with patch.object(model_agents, 'call_model', model):
-                self.inspect(log(message, 'CRITICAL') + '关键同步任务整体失败\n')
+                self.inspect(log(message, 'CRITICAL') + 'Traceback (most recent call last):\n'
+                             'RuntimeError: 关键同步任务整体失败\n')
 
         self.inspect(log(message))
         self.tick()

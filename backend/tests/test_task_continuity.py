@@ -92,7 +92,7 @@ class TaskContinuityTests(AlertTestSupport, unittest.TestCase):
             with self.subTest(delayed=delayed):
                 self.log = self.root / f'all-delayed-{index}.log'
                 self.assert_no_links(self.inspect(log(3, '批次 east 开始同步')))
-                self.assert_no_links(self.inspect(log(2, delayed)))
+                self.assert_no_links(self.inspect(log(2, delayed, 'ERROR' if '失败' in delayed else 'INFO')))
                 closed = self.inspect(log(4, '批次 east 已完成同步'))
                 link, = closed['result']['task_continuity']['links']
                 self.assertEqual((link['relation'], link['previous']['original_line']), ('开始后完成', 1))

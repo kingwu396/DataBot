@@ -36,7 +36,7 @@ def verify_archive(path, temporary, manifest, metadata, byte_offset, deadline):
         raise RuntimeError('证据 ZIP 校验失败，证据备份未完成') from None
 
 
-def backup_evidence(path, destination, findings, deadline, identity, *, source_range=None):
+def backup_evidence(path, destination, findings, deadline, identity, *, source_range=None, boundaries=()):
     lines = {line for item in findings for line in item['lines']}
     if not lines:
         return {'status': 'empty', 'records': 0, 'bytes': 0, 'elapsed': 0}
@@ -53,7 +53,7 @@ def backup_evidence(path, destination, findings, deadline, identity, *, source_r
             targets = iter(sorted(lines))
             target = next(targets, None)
             with path.open('rb') as source, ZipFile(output, 'w', compression=ZIP_STORED) as archive:
-                for line, begin, end, _, raw in records(source):
+                for line, begin, end, _, raw in records(source, boundaries=boundaries):
                     check_cancelled()
                     if time.monotonic() >= deadline:
                         raise RuntimeError('达到任务时间限制，证据备份未完成')

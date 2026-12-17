@@ -174,7 +174,7 @@ class Group:
             yield row
 
 
-def records(source):
+def records(source, *, boundaries=()):
     """Yield original records with their starting line and half-open byte range."""
     start_line = 1
     start_byte = end_byte = 0
@@ -184,7 +184,7 @@ def records(source):
         if line_number % 4096 == 0:
             check_cancelled()
         next_stamp = TIMESTAMP.match(line)
-        if next_stamp or SIMPLE_BYTES.match(line):
+        if next_stamp or SIMPLE_BYTES.match(line) or end_byte in boundaries:
             if buffer:
                 yield start_line, start_byte, end_byte, stamp, buffer
             start_line, start_byte, stamp = line_number, end_byte, next_stamp.group() if next_stamp else None

@@ -1,15 +1,20 @@
 """Check impact evidence, final grading and delivery timing without a live model or bot."""
 import json
+import re
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from fastapi import HTTPException
+
 import evidence
+import feishu
 import main
 import model_agents as agents
 import test_alerts as fixture
 
 OUTAGE = '当日预测全部失败，所有站点均无结果输出'
+MODES = (('raw', False), ('summary', False), ('auto', False), ('auto', True))
 
 
 def judgment(quote, impact_type='全部无产出'):
@@ -24,11 +29,12 @@ class SeverityReviewTests(unittest.TestCase):
         self.sandbox.configure()
         self.sequence = 0
 
-    def inspect(self, mode, message, initial, review):
+    def inspect(self, mode, message, initial, review, *, stack='', force_summary=False, focused=False,
+                level='CRITICAL'):
         self.sequence += 1
         path = self.sandbox.root / f'case-{self.sequence}.log'
-        record = fixture.log(message, 'CRITICAL', location=self.sequence)
-        path.write_text(record)
+        record = fixture.log(message, level, location=self.sequence) + stack
+        path.write_text(record + (fixture.log('例行心跳', 'INFO') * 600 if force_summary else ''))
         requests = []
         advice = []
 
@@ -40,7 +46,14 @@ class SeverityReviewTests(unittest.TestCase):
             if system == agents.SEVERITY_REVIEW_SYSTEM:
                 requests.extend(json.loads(body))
                 return json.dumps({'reviews': [review]})
-            ref = 'B0' if mode == 'raw' else json.loads(body.splitlines()[0])['ref']
+            if system == agents.CHECK_FAILURE_SYSTEM:
+                ref = json.loads(body)[0]['ref']
+            elif (match := re.match(r'\[(B\d+)\]', body)):
+                if focused:
+                    return '{"findings":[]}'
+                ref = match[1]
+            else:
+                ref = json.loads(body.splitlines()[0])['ref']
             return json.dumps({'findings': [{'summary': '预测异常', 'kind': '明确错误',
                                             'severity': initial, 'refs': [ref]}]})
 
@@ -50,6 +63,9 @@ class SeverityReviewTests(unittest.TestCase):
         row = main.get_analysis(job)
         self.assertEqual(row['status'], 'completed', row['error'])
         result = row['result']
+        self.assertEqual(result['automatic_selection'], mode == 'auto')
+        self.assertEqual(result['agents']['recognition']['mode'],
+                         'summary' if mode == 'summary' or force_summary else 'raw')
         finding, = result['agents']['recognition']['findings']
         entry, = advice
         self.assertEqual((entry['id'], entry['severity']), ('F1', finding['severity']))
@@ -120,3 +136,64 @@ class SeverityReviewTests(unittest.TestCase):
                 evidence.apply_severity_review(group, judgment(quote, category))
                 self.assertEqual(group['severity'], '一般')
                 self.assertFalse(group.get('impact_quote'))
+
+    def test_confirmed_outages_alert_immediately_in_each_strategy(self):
+        for mode, force_summary in MODES:
+            for message, stack in (
+                ('所有站点的预测结果都未生成，原因待确认', ''),
+                ('所有站点本轮产出为 0', ''),
+                ('所有站点均未产出预测结果，关键任务失败数为 0', ''),
+                ('关键预测任务整体失败，原因可能是数据库连接异常', ''),
+                ('主进程异常退出', ''),
+                ('关键任务整体失败 ' + '详细字段' * 420, ''),
+                ('关键任务失败数为 0', 'Traceback (most recent call last):\nRuntimeError: 全部站点未产出结果\n'),
+            ):
+                with self.subTest(mode=mode, force_summary=force_summary, message=message):
+                    before = self.sandbox.network.call_count
+                    job, finding, _ = self.inspect(mode, message, '一般', {}, stack=stack,
+                                                  force_summary=force_summary, focused=bool(stack))
+                    self.assertEqual(finding['severity'], '严重')
+                    self.assertTrue(finding['impact_quote'])
+                    preview = main.preview_feishu(job, feishu.PreviewRequest())
+                    manual, = preview['messages']
+                    self.sandbox.tick()
+                    self.assertEqual(self.sandbox.network.call_count, before + 1)
+                    self.assertIn('DataBot 严重告警', self.sandbox.sent_text())
+                    self.assertIn('证据原文行号：', self.sandbox.sent_text())
+                    self.assertEqual(self.sandbox.sent_text(), manual)
+                    self.assertEqual([case['severity'] for case in main.get_alerts()['cases']
+                                      if case['analysis_id'] == job], ['严重'])
+
+    def test_zero_failure_counters_do_not_create_alerts_in_each_strategy(self):
+        for mode, force_summary in MODES:
+            for level, message in (('CRITICAL', '关键任务失败数为 0'), ('WARNING', '全站预测任务失败数: 0'),
+                                   ('CRITICAL', '关键任务失败数=0，全部任务正常完成'), ('INFO', '关键任务失败 0 次')):
+                with self.subTest(mode=mode, force_summary=force_summary, message=message, level=level):
+                    job, finding, _ = self.inspect(mode, message, '严重', judgment(message, '关键任务失败'),
+                                                  force_summary=force_summary, level=level)
+                    self.assertNotEqual(finding['severity'], '严重')
+                    self.assertTrue(finding['zero_failure_count'])
+                    with self.assertRaises(HTTPException) as preview:
+                        main.preview_feishu(job, feishu.PreviewRequest())
+                    self.assertEqual(preview.exception.status_code, 400)
+                    self.assertIn('没有符合告警规则', preview.exception.detail)
+                    self.sandbox.tick()
+                    self.assertFalse([case for case in main.get_alerts()['cases'] if case['analysis_id'] == job])
+        self.sandbox.tick(3600)
+        self.sandbox.network.assert_not_called()
+
+    def test_qualifiers_cannot_be_removed_by_the_model_or_the_preview(self):
+        quote = '关键任务整体失败'
+        for mode, force_summary in MODES:
+            for message in ('关键预测任务接近失败阈值', '如果关键任务整体失败，所有站点将无结果产出',
+                            quote + ' ' * 1620 + '并未发生', '所有站点上报错误，仍有结果',
+                            '导出失败，关键任务失败数为 0', '关键任务整体失败？', '全站预期产出为 0'):
+                with self.subTest(mode=mode, force_summary=force_summary, message=message[:60]):
+                    job, finding, _ = self.inspect(mode, message, '严重', judgment(quote, '关键任务失败'),
+                                                  force_summary=force_summary)
+                    self.assertEqual(finding['severity'], '一般')
+                    self.assertFalse(finding.get('impact_quote'))
+                    self.sandbox.tick()
+                    self.sandbox.network.assert_not_called()
+                    self.assertEqual([case['severity'] for case in main.get_alerts()['cases']
+                                      if case['analysis_id'] == job], ['一般'])

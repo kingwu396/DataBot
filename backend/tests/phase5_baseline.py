@@ -54,8 +54,9 @@ def cases():
         ('reverse', ['关键任务整体失败', '仅个别对象受影响'], '严重'),
         ('unsupported', ['仅个别对象受影响', '重复报告局部失败'], '一般'),
     ):
-        yield Case('T02-' + label, [log('同步失败') + detail + '\n' for detail in details],
-                   {1: level, 3: level})
+        records = [log('同步失败') + f'Traceback (most recent call last):\nRuntimeError: {detail}\n'
+                   for detail in details]
+        yield Case('T02-' + label, records, {1: level, 4: level})
     for upload in (False, True):
         yield Case('T03-' + ('upload' if upload else 'inspection'),
                    [log('局部错误', location=i) for i in range(1, 4)] + [log('关键任务整体失败', 'CRITICAL')],

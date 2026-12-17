@@ -34,7 +34,7 @@ def number_lines(chunk, offset, first_line, previous_event=None):
     return ''.join(numbered), references, previous_event
 
 
-def resolve_finding(item, references, chunk_number):
+def resolve_finding(item, references, chunk_number, *, event_refs=None):
     refs = item.get('refs')
     if not isinstance(refs, list) or not refs or any(not isinstance(ref, str) or ref not in references for ref in refs):
         raise RuntimeError('异常识别 Agent 返回的证据编号无效')
@@ -42,6 +42,25 @@ def resolve_finding(item, references, chunk_number):
     if not isinstance(item.get('summary'), str) or not item['summary'].strip():
         raise RuntimeError('异常识别 Agent 返回的摘要格式不正确')
     cited = [references[ref] for ref in refs]
+    # Raw references are physical lines, summary references are complete records.
+    # Inspect the rest of each cited raw event too, including stack lines a
+    # focused error check saw but could only cite by its header reference.
+    source_refs = (sorted({key for row in cited for key in event_refs[row['event_id']]},
+                          key=lambda ref: int(ref[1:])) if event_refs is not None else refs)
+    sources = [(ref, references[ref]['text']) for ref in source_refs if references[ref].get('complete_line', True)]
+    kind = item.get('kind')
+    proof = None
+    if kind == '明确错误':
+        for ref, source in sources:
+            if proof := impact_proof(source):
+                # Keep the line that established impact in the report and archive.
+                if ref not in refs:
+                    refs = sorted([*refs, ref], key=lambda ref: int(ref[1:]))
+                    cited = [references[key] for key in refs]
+                break
+    counts_only = (len(sources) == len(source_refs) and bool(sources)
+                   and all(references[ref]['is_header'] and not references[ref].get('continues') for ref in source_refs)
+                   and all(zero_failure_count(source) for _, source in sources))
     lines = sorted({row['line'] for row in cited})
     evidence = ''.join(row['text'] for row in cited)
     event_ids = sorted({row['event_id'] for row in cited})
@@ -60,18 +79,9 @@ def resolve_finding(item, references, chunk_number):
                 title = f'{filename}:{line}：{message}'
                 break
     excerpt = evidence[:1600]
-    quote = item.get('impact_quote')
-    category = item.get('impact_type')
-    proof = None
-    if (item.get('kind') == '明确错误' and isinstance(quote, str) and 3 <= len(quote.strip()) <= 240
-            and category in ('关键任务失败', '进程中断', '全部无产出')):
-        proof = impact_proof(evidence, quote, category)
-    if len(evidence) > 1600:
-        # Keep late impact evidence visible even when a traceback fills the preview.
-        impact = proof or severe_impact(evidence)
-        if impact and impact not in excerpt:
-            excerpt = evidence[:1200] + '\n…\n' + impact
-    return {'impact_quote': proof, 'event_signature': signature, 'event_key': key, 'event_title': title, 'summary': item['summary'][:240].strip(), 'evidence': excerpt,
+    if proof and proof not in excerpt:
+        excerpt = evidence[:1200] + '\n…\n' + proof
+    finding = {'impact_quote': proof, 'event_signature': signature, 'event_key': key, 'event_title': title, 'summary': item['summary'][:240].strip(), 'evidence': excerpt,
             'evidence_truncated': len(evidence) > 1600, 'evidence_verified': True,
             'refs': refs, 'line': lines[0], 'lines': lines, 'occurrences': len(event_ids),
             'event_ids': event_ids, 'error_event_ids': sorted(error_event_ids),
@@ -80,6 +90,13 @@ def resolve_finding(item, references, chunk_number):
             'severity': item.get('severity') if item.get('severity') in ('严重','一般','提示','待确认') else '待确认',
             'kind': item.get('kind') if item.get('kind') in ('明确错误','待确认线索','普通提示') else '待确认线索',
             'chunk': chunk_number}
+    if counts_only:
+        # An error-level header remains covered and downloadable. Show what
+        # the original record says and keep this finding out of business alerts.
+        finding.update(zero_failure_count=True, severity='一般' if kind == '明确错误' else '提示',
+                       summary='日志统计显示失败数为 0。',
+                       severity_note='原文仅记录零失败计数和正常状态。')
+    return finding
 
 
 def register_findings(segment, findings, task_scopes, *, ignored_warning_lines=()):
@@ -105,54 +122,75 @@ def priority(item):
     return 3 if item['kind'] == '普通提示' and item['severity'] == '提示' else 2
 
 
-# A model quote can locate an impact, but never remove qualifiers from a sentence.
+# Keep the qualifiers in the original statement when grading an impact.
 UNCERTAIN = re.compile(
     r'未发生|未出现|没有发生|没有导致|没有(?:关键|核心|进程)|不曾|并没有|未引发|未中断|未失败|无异常|不是|并非|不表示|无证据|可能|疑似|若|如果|假如|是否|避免|模拟|演练|'
-    r'并未|未导致|不代表|未发现|不会|非关键|未见|未造成|预计|假设|预防|不影响|未影响|请勿|'
-    r'未整体|未全部|并不|不意味着|不等于|尚未确认|未确认|待确认|失败率|失败数(?:为|=)?0|未能证明|没有证据|不会导致|未崩溃|已排除|\b(?:not|no evidence|could|if|simulated)\b', re.I)
-LOCAL = re.compile(r'个别|部分|局部|仅|单个|某个|其中一个|单站|子进程|测试环境|重试成功|已恢复|正常产出|仍有结果')
-TASK = re.compile(r'预测|训练|同步|导入|导出|上传|任务|计算|主流程|主程序|生产|作业|批处理|业务|流水线')
-SCOPE = re.compile(r'全(?:部|量|局|网|线|站|平台|公司|部站点)|所有|整体|关键|核心|主流程|主程序|主要业务|无一|均未|整个')
-OUTAGE = re.compile(r'失败|中断|终止|崩溃|停摆|宕机|停止运行|中止|瘫痪|未能执行|无法执行')
+    r'并未|未导致|不代表|未发现|不会|非关键|未见|未造成|预计|预期|假设|预防|不影响|未影响|请勿|'
+    r'未整体|未全部|并不|不意味着|不等于|尚未确认|未确认|待确认|未能证明|没有证据|未崩溃|已排除|'
+    r'\b(?:not|no evidence|could|if|simulated)\b', re.I)
+NON_ASSERTION = re.compile(r'接近|逼近|阈值|预警|风险|概率|告警规则')
+LOCAL = re.compile(r'个别|部分|局部|只(?:有|影响)|仅|单个|某个|其中一个|单站|子进程|测试环境|'
+                   r'重试成功|已恢复|正常产出|仍有结果|其余.{0,16}(?:成功|正常|有结果)')
+CAUSE = re.compile(r'^(?:(?:故障|失败|中断|异常|根本|具体)?原因|根因)(?:\s|[:：为是]|尚|还|待|未|不明|可能|未知|暂)')
+TASK = r'预测|训练|同步|导入|导出|上传|任务|计算|主流程|主程序|生产|作业|批处理|业务|流水线|调度'
+SCOPE = r'全(?:部|量|局|网|线|站|平台|公司)|所有|整体|关键|核心|主流程|主程序|主要业务|整个'
+OUTAGE = (r'失败(?!\s*(?:率|数|次数|计数|任务数|阈值|风险|告警|条件|统计|[0０]\s*(?:次|条|个|项)))'
+          r'|中断|终止|崩溃|停摆|宕机|停止运行|中止|瘫痪|未能执行|无法执行')
+TASK_OUTAGE = re.compile(
+    rf'(?:(?:{SCOPE}).{{0,24}}(?:{TASK})|(?:{TASK}).{{0,24}}(?:{SCOPE})|主流程|主程序|主要业务)'
+    rf'(?:\s|本轮|本次|整体|全部|彻底|均|都|已|最终|执行|运行|处理|异常)*(?:{OUTAGE})')
 NO_OUTPUT = re.compile(
-    r'(?:没有|未能|未|无法|不能|无|零|不再)(?:正常|任何|生成|输出|产出|得到|返回|产生){0,3}(?:结果|输出|产出|预测值|报表)|'
-    r'(?:结果|输出|产出|预测值|报表)(?:均|全部|文件)?(?:未生成|没有生成|未产出|无法产出|为空|为零|缺失|为0)')
-PROCESS = re.compile(r'(?:进程|主程序)(?:异常|被迫|已)?(?:终止|崩溃)|\bprocess (?:terminated|crashed)\b', re.I)
+    r'(?:没有|未能|未|无法|不能|无|不再)(?:生成|输出|产出|得到|返回|产生|任何|预测|正常){0,4}(?:结果|输出|产出|预测值|报表)|'
+    r'(?:结果(?:文件)?|输出|产出|预测值|报表)(?:均|全都|都|全部)?(?:未生成|没有生成|未产出|无法产出|为空|缺失)|'
+    r'(?:产出(?:量|数(?:量)?)?|(?:结果|输出)(?:量|数(?:量)?))\s*(?:为|[:：=])\s*(?:0(?![\d.．%％])|零)')
+OUTPUT_SCOPE = re.compile(rf'(?:{SCOPE}|无一|均未)')
+PROCESS = re.compile(r'(?:进程|主程序)(?:\s|已)*(?:异常退出|(?:异常|被迫)?(?:终止|中断|崩溃))|'
+                     r'\bprocess (?:terminated|crashed)\b', re.I)
+ENGLISH_TASK_OUTAGE = re.compile(r'\bcritical task failed entirely\b', re.I)
+ZERO_FAILURE = re.compile(r'(?:(?:全站|所有站点|全量|全部|关键|核心|当日|本轮|本批|累计|预测|训练|同步|导入|导出|上传|任务|作业|执行|处理)\s*)*'
+                          r'失败(?:(?:数(?:量)?|次数|计数|任务数)\s*(?:为|[:：=])?\s*[0０](?:\s*(?:次|条|个|项))?'
+                          r'|\s*[0０]\s*(?:次|条|个|项))')
+NORMAL_STATUS = re.compile(r'(?:(?:全部|所有|本轮|本批|预测|训练|同步|任务|作业)\s*)*'
+                           r'(?:正常完成|正常运行|正常结束|执行成功|成功完成|成功)')
 
 
-def impact_proof(text, quote='', impact_type=None):
-    """Check scope and consequence together in the source, even for a short quoted fragment."""
-    for sentence in re.split(r'[。；;\n]', text):
-        if not sentence or (quote and quote not in sentence):
-            continue
-        tag = LEVEL.search(sentence)
-        message = sentence[tag.end():].lstrip(' ]:：') if tag else sentence.strip()
-        if quote and quote not in message:
-            continue
-        if UNCERTAIN.search(message) or LOCAL.search(message):
-            continue
-        categories = set()
-        for clause in re.split(r'[，,]', message):
-            if quote and quote not in clause and clause not in quote:
+def message_body(line):
+    tag = LEVEL.search(line)
+    return line[tag.end():].lstrip(' ]:：').strip() if tag else line.strip()
+
+
+def zero_failure_count(text):
+    """Only suppress a record that consists entirely of normal status/counts."""
+    clauses = [clause.strip() for clause in re.split(r'[，,。；;]', message_body(text)) if clause.strip()]
+    return bool(clauses and any(ZERO_FAILURE.fullmatch(clause) for clause in clauses)
+                and all(ZERO_FAILURE.fullmatch(clause) or NORMAL_STATUS.fullmatch(clause) for clause in clauses))
+
+
+def impact_proof(text):
+    for line in text.splitlines():
+        for statement in re.finditer(r'([^。；;！？?]+)([。；;！？?]?)', message_body(line)):
+            sentence, punctuation = statement.groups()
+            if punctuation in ('？', '?'):
                 continue
-            if PROCESS.search(clause):
-                categories.add('进程中断')
-            if 'critical task failed entirely' in clause.lower():
-                categories.add('关键任务失败')
-            # Scope and outcome must refer to the same clause.
-            if SCOPE.search(clause):
-                if NO_OUTPUT.search(clause):
-                    categories.add('全部无产出')
-                if (OUTAGE.search(clause) and not re.search(r'成功|正常(?:完成|运行|结束)|已达标|全部达标', clause)
-                        and (TASK.search(clause) or impact_type == '关键任务失败')):
-                    categories.add('关键任务失败')
-        if not categories or (impact_type and impact_type not in categories):
-            continue
-        if len(message) <= 240:
-            return message
-        # Do not present a truncated long sentence as the basis of an upgrade.
-        if quote and len(quote) <= 240 and impact_proof(quote):
-            return quote
+            clauses = [clause.strip() for clause in re.split(r'[，,]', sentence)]
+            claims = [clause for clause in clauses if not CAUSE.match(clause)]
+            # A cause can be uncertain even when the outage is established.
+            # Conditions and negations elsewhere in the statement still apply.
+            if any(UNCERTAIN.search(clause) or LOCAL.search(clause) for clause in claims):
+                continue
+            for clause in claims:
+                if NON_ASSERTION.search(clause):
+                    continue
+                match = PROCESS.search(clause) or TASK_OUTAGE.search(clause) or ENGLISH_TASK_OUTAGE.search(clause)
+                if match:
+                    proof = match[0]
+                elif (scope := OUTPUT_SCOPE.search(clause)) and (output := NO_OUTPUT.search(clause)):
+                    proof = clause[min(scope.start(), output.start()):max(scope.end(), output.end())]
+                else:
+                    continue
+                # Shorten the quote only after validating the entire statement.
+                if len(proof) <= 240:
+                    return clause if len(clause) <= 240 else proof
     return None
 
 
@@ -173,8 +211,10 @@ def apply_severity_review(group, judgment):
         return
     category = judgment.get('impact_type')
     if judgment.get('severity') == '严重' and category in ('关键任务失败', '全部无产出', '进程中断'):
-        proof = impact_proof(group['evidence'], quote, category)
-        if not proof:
+        # Only confirm impact already validated from the complete source.
+        # The review sees a bounded preview, which may omit a qualifier.
+        proof = group.get('impact_quote')
+        if group['severity'] != '严重' or not proof or (quote not in proof and proof not in quote):
             return
         group.update(severity='严重', impact_quote=proof, severity_note='复核原文后确认严重影响。')
     elif (judgment.get('severity') == '一般' and category == '局部' and LOCAL.search(quote)
@@ -187,13 +227,13 @@ def apply_severity_review(group, judgment):
 
 def merge_group(members, index):
     levels = {item['severity'] for item in members}
-    best = min(members, key=priority)
+    best = min(members, key=lambda item: (bool(item.get('zero_failure_count')), priority(item)))
     note = proof = None
     review = len(levels) > 1 and '严重' in levels
     for item in members:
         if item['kind'] != '明确错误':
             continue
-        supported = item.get('impact_quote') or severe_impact(item['evidence'])
+        supported = item.get('impact_quote')
         if supported:
             best, proof = item, supported
             review |= item['severity'] != '严重'

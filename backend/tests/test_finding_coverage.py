@@ -128,7 +128,8 @@ class FindingCoverageTests(unittest.TestCase):
                 {'refs': refs[:1], 'summary': '同步失败', 'kind': '明确错误', 'severity': '一般'},
                 {'refs': refs[1:], 'summary': '关键任务整体失败', 'kind': '明确错误', 'severity': '严重'}]})
 
-        text = fixture.log('同步失败') * 2 + 'stack\n' * 300 + '关键任务整体失败\n'
+        text = (fixture.log('同步失败') * 2 + 'Traceback (most recent call last):\n'
+                + '    step()\n' * 300 + 'RuntimeError: 关键任务整体失败\n')
         with patch.object(agents, 'call_model', model):
             row = self.inspect(text)
         self.assertEqual(row['status'], 'completed', row['error'])

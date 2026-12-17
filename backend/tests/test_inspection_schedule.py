@@ -190,6 +190,89 @@ class InspectionScheduleTests(unittest.IsolatedAsyncioTestCase):
         next_range = scheduled_runs()[-1]['result']['inspection']
         self.assertEqual((next_range['first_line'], next_range['last_line']), (3, 3))
 
+    async def test_catch_up_reloads_saved_model_and_redaction_after_retry(self):
+        settings = main.default_settings()
+        settings.update(redact=False, api_key='fake-old-key')
+        settings['profiles']['openai'] = {'base_url': 'https://old-model.example/v1', 'model': 'old-model'}
+        main.save_settings(main.ModelSettings(**settings))
+        main.save_inspection_schedule(self.settings)
+        self.clock.time.return_value = at(6, 9)
+        self.model.side_effect = model_agents.ModelError('模拟模型故障', False)
+        main.run_due_inspection()
+
+        def recover(config, system, user, timeout):
+            if 'initial' in user:
+                settings.update(redact=True, api_key='fake-current-key')
+                settings['profiles']['openai'] = {'base_url': 'https://current-model.example/v1', 'model': 'current-model'}
+                main.save_settings(main.ModelSettings(**settings))
+                append_log(self.log, 'appended-during-retry token=fake-sensitive-value')
+            return '{"findings":[]}'
+
+        self.model.reset_mock(side_effect=True)
+        self.model.side_effect = recover
+        self.clock.time.return_value = at(7, 9)
+        main.run_due_inspection()
+
+        failed, retried, followup = scheduled_runs()
+        self.assertEqual([row['status'] for row in (failed, retried, followup)], ['failed', 'completed', 'completed'])
+        for job, expected in ((retried, (1, 1, True)), (followup, (2, 2, False))):
+            window = job['result']['inspection']
+            self.assertEqual((window['first_line'], window['last_line'], window['retry']), expected)
+        old_call, new_call = self.model.call_args_list
+        old, _, old_prompt, _ = old_call.args
+        new, _, new_prompt, _ = new_call.args
+        self.assertEqual((old['model'], old['base_url'], old['redact']), ('old-model', 'https://old-model.example/v1', False))
+        self.assertEqual((new['model'], new['base_url'], new['redact']),
+                         ('current-model', 'https://current-model.example/v1', True))
+        self.assertEqual(new['api_key'], 'fake-current-key')
+        self.assertIn('initial', old_prompt)
+        self.assertNotIn('appended-during-retry', old_prompt)
+        self.assertIn('appended-during-retry token=[已脱敏]', new_prompt)
+        self.assertNotIn('fake-sensitive-value', new_prompt)
+        with main.connect() as db:
+            state, active = db.execute('SELECT state, active_job FROM inspection_checkpoints WHERE filename=?',
+                                       (self.log.name,)).fetchone()
+        self.assertNotIn('pending', json.loads(state))
+        self.assertEqual(json.loads(state)['checkpoint']['offset'], self.log.stat().st_size)
+        self.assertIsNone(active)
+
+    async def test_catch_up_with_missing_current_model_keeps_appended_bytes_unread(self):
+        main.save_inspection_schedule(self.settings)
+        self.clock.time.return_value = at(6, 9)
+        self.model.side_effect = model_agents.ModelError('模拟模型故障', False)
+        main.run_due_inspection()
+        old_end = self.log.stat().st_size
+        saved_settings = main.load_settings()
+
+        def recover(config, system, user, timeout):
+            if 'initial' in user:
+                with main.connect() as db:
+                    db.execute("DELETE FROM settings WHERE key='model'")
+                append_log(self.log, 'appended-without-model')
+            return '{"findings":[]}'
+
+        self.model.reset_mock(side_effect=True)
+        self.model.side_effect = recover
+        self.clock.time.return_value = at(7, 9)
+        main.run_due_inspection()
+        _, retried, followup = scheduled_runs()
+        self.assertEqual(retried['status'], 'completed')
+        self.assertEqual((followup['status'], followup['result'].get('failure_stage')), ('failed', 'config'))
+        self.model.assert_called_once()
+        with main.connect() as db:
+            state, active = db.execute('SELECT state, active_job FROM inspection_checkpoints WHERE filename=?',
+                                       (self.log.name,)).fetchone()
+        self.assertEqual(json.loads(state)['checkpoint']['offset'], old_end)
+        self.assertIsNone(active)
+
+        main.save_settings(main.ModelSettings(**saved_settings))
+        self.clock.time.return_value = at(8, 9)
+        main.run_due_inspection()
+        last = scheduled_runs()[-1]
+        self.assertEqual(last['status'], 'completed')
+        self.assertEqual(last['result']['inspection']['first_line'], 2)
+        self.assertIn('appended-without-model', self.model.call_args.args[2])
+
     async def test_failed_retry_preserves_progress_and_does_not_block_other_files(self):
         first = self.log.with_name('run-a.log')
         first.write_text(log_line('confirmed'))

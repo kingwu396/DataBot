@@ -30,8 +30,10 @@ import feishu_profiles
 import projects
 from evidence import ERROR_LEVELS, LEVEL, START as LOG_START
 from evidence_backup import backup_evidence
-from incremental import (Checkpoint, Snapshot, changed, check_time, complete_end, open_source,
+import model_agents
+from incremental import (Checkpoint, Snapshot, Window, changed, check_time, complete_end, open_source,
                          original_coordinates, snapshot, verify)
+from inspection_audit import InspectionAudit
 from inspection_schedule import (AnalysisMode, ScheduleSettings, configure_schedule, init_schedule,
                                  discover_log_names, next_scheduled_run, read_schedule, schedule_view)
 from log_preview import FAILURE, source_identity
@@ -395,15 +397,57 @@ def process(job_id, path, delete_after, config, inspection=None):
                   if window else None)
     source_range = {**window.details(inspection.snapshot.retry), 'filename': inspection.source.name} if window else None
 
-    def audit(recognition):
-        covered = {line for item in recognition.get('findings', [])
-                   if item.get('kind') == '明确错误' and item.get('evidence_verified')
-                   and item.get('severity') in ('严重', '一般') and item.get('error_record_count')
-                   for line in set(item.get('error_lines', [])).intersection(item['lines'])}
-        missing = [line for line in error_lines if line not in covered]
-        result['error_audit'] = {'total': len(error_lines), 'covered': len(error_lines) - len(missing),
+    independent = InspectionAudit() if window else None
+
+    def audit(recognition, *, require_final=False):
+        def is_confirmed(item):
+            return (item.get('kind') == '明确错误' and item.get('evidence_verified')
+                    and item.get('severity') in ('严重', '一般'))
+
+        final_lines = {item['id']: set(item['lines']) for item in recognition.get('findings', [])
+                       if is_confirmed(item)}
+        confirmed = []
+        for segment in recognition.get('segments', []):
+            for item in segment['findings']:
+                if not is_confirmed(item):
+                    continue
+                lines = set(item['lines'])
+                if require_final:
+                    lines.intersection_update(final_lines.get(item.get('finding_id'), ()))
+                confirmed.append((item, lines))
+        covered = {line for item, lines in confirmed for line in lines.intersection(item.get('error_lines', []))}
+        required = set(error_lines)
+        if independent is not None:
+            required.update(independent.faults)
+            # The old parser may not mark the level of a supported JSON or
+            # business-status record. Accept an actual model citation of its
+            # original header, never a later line added as review context.
+            scanned = set(error_lines)
+            refs = {ref: record.line for record in independent.faults.values()
+                    if record.line not in scanned
+                    for ref in (f'B{record.start_byte}', f'L{record.line}')}
+            for item, lines in confirmed:
+                direct = {refs[ref] for ref in item['refs'] if ref in refs}
+                if len(direct) == 1 and not item.get('error_lines'):
+                    covered.update(direct.intersection(lines))
+        missing = sorted(required - covered)
+        result['error_audit'] = {'total': len(required), 'covered': len(required) - len(missing),
                                  'missing': len(missing), 'lines': missing}
+        if independent is not None:
+            result['independent_audit'] = independent.view(missing)
         return missing
+
+    def archive_findings(findings, missing):
+        blocked_lines = set(missing)
+        if independent is not None:
+            blocked_lines.update(independent.format_issues)
+        records = independent.faults | independent.format_issues if independent is not None else {}
+        # The backup parser also needs these boundaries for unfamiliar headers
+        # and to keep the complete independently detected traceback together.
+        boundaries = {offset for record in records.values() for offset in (record.start_byte, record.end_byte)}
+        grouped = [*findings, {'lines': blocked_lines}] if blocked_lines else findings
+        return backup_evidence(path, data_dir() / 'evidence' / f'{job_id}.zip', grouped, deadline, identity,
+                               source_range=source_range, boundaries=boundaries)
 
     def result_json():
         if not window:
@@ -429,11 +473,19 @@ def process(job_id, path, delete_after, config, inspection=None):
         check_cancelled()
         update(job_id, status="running")
         identity = source_identity(path)
+        if independent is not None:
+            independent.scan(path, deadline - model_agents.BACKUP_RESERVE)
+            if (independent.digest != window.digest or independent.bytes_read != window.end.offset - window.begin
+                    or independent.physical_lines != window.end.next_line - window.first_line):
+                independent.digest = None
+                raise RuntimeError('独立核对读取的原文与本轮巡检快照不一致')
         observations = BusinessObservations()
         warning_rules = frozenset((config.get('business_rules') or {}).get('ignorable_warnings', ()))
         ignored_warning_lines = set()
         result = scan_log(path, deadline, observations, error_lines, continuity,
                           ignorable_warnings=warning_rules, ignored_warning_lines=ignored_warning_lines)
+        if independent is not None:
+            audit({})
         if ignored_warning_lines:
             config = {**config, 'ignored_warning_lines': ignored_warning_lines}
             result['project_rule_ignored_warnings'] = len(ignored_warning_lines)
@@ -473,9 +525,11 @@ def process(job_id, path, delete_after, config, inspection=None):
         result['agents'] = agents
         if not agents['recognition']['analysis_progress']['complete']:
             raise RuntimeError('问题分析存在未确认的问题，未确认本次结果')
-        missing = audit(agents['recognition'])
-        if missing:
-            agents['recognition'].update(complete=False, note=f'还有 {len(missing)} 条错误未核对，原文行号见错误核对结果。')
+        missing = audit(agents['recognition'], require_final=True)
+        format_issues = len(independent.format_issues) if independent is not None else 0
+        if missing or format_issues:
+            agents['recognition'].update(
+                complete=False, note=f'有 {len(missing)} 条故障未覆盖、{format_issues} 处原文无法核对，读取位置已保留。')
         report('backing_up', agents['recognition'])
         if source_identity(path) != identity:
             raise RuntimeError('分析期间源文件发生变化，无法确认分析和证据')
@@ -484,11 +538,8 @@ def process(job_id, path, delete_after, config, inspection=None):
                         for item in segment.get('excluded_findings', [])
                         if item.get('review_records') or item.get('warning_rule_matched'))
         findings.extend(item for item in agents['recognition']['findings'] if item.get('business_observation'))
-        if missing:
-            findings.append({'lines': missing})
-        backup = backup_evidence(path, data_dir() / 'evidence' / f'{job_id}.zip', findings, deadline, identity,
-                                 source_range=source_range)
-        if any(item['lines'] for item in findings) and not (
+        backup = archive_findings(findings, missing)
+        if (missing or format_issues or any(item['lines'] for item in findings)) and not (
             backup.get('status') == 'completed' and backup.get('records', 0) > 0
             and backup.get('verified_records') == backup['records']
         ):
@@ -516,13 +567,15 @@ def process(job_id, path, delete_after, config, inspection=None):
         result['failure_stage'] = result.get('agent_stage', 'running')
         if result['failure_stage'] == 'backing_up' and 'evidence_backup' not in result:
             result['evidence_backup'] = {'status': 'failed', 'error': message}
-        if error_lines and 'counts' in result and 'evidence_backup' not in result:
-            # A failed model must not discard the only copy of an uploaded error.
+        if independent is not None or error_lines:
             audit(result.get('recognition_progress') or {})
+        raw_faults = set(error_lines)
+        if independent is not None:
+            raw_faults.update(independent.faults)
+        if (raw_faults or (independent is not None and independent.format_issues)) and 'evidence_backup' not in result:
+            # Retain raw evidence even if recognition never returned.
             try:
-                result['evidence_backup'] = backup_evidence(
-                    path, data_dir() / 'evidence' / f'{job_id}.zip', [{'lines': error_lines}],
-                    deadline, identity, source_range=source_range)
+                result['evidence_backup'] = archive_findings([], raw_faults)
             except AnalysisCancelled:
                 finish('cancelled')
                 return
@@ -558,14 +611,42 @@ def new_job(filename, incremental=False):
     return job_id
 
 
+def confirmed_window(checkpoint, state, outcome, verified_empty):
+    if verified_empty is not None:
+        return (not state.get('pending') and verified_empty.begin == verified_empty.end.offset
+                and asdict(verified_empty.end) == checkpoint)
+    pending = Window.from_json(state['pending']) if state.get('pending') else None
+    if pending is None or asdict(pending.end) != checkpoint:
+        return False
+    audit = outcome.get('independent_audit') or {}
+    errors = outcome.get('error_audit') or {}
+    backup = outcome.get('evidence_backup') or {}
+    recognition = (outcome.get('agents') or {}).get('recognition') or {}
+    return (recognition.get('complete') is True and (recognition.get('analysis_progress') or {}).get('complete') is True
+            and audit.get('status') == 'passed' and audit.get('digest') == pending.digest
+            and audit.get('bytes') == pending.end.offset - pending.begin
+            and audit.get('physical_lines') == pending.end.next_line - pending.first_line
+            and audit.get('format_issues') == 0 and errors.get('missing') == 0
+            and (backup.get('status') == 'empty' and errors.get('total') == 0
+                 or backup.get('status') == 'completed' and backup.get('records', 0) > 0
+                 and backup.get('records') == backup.get('verified_records')))
+
+
 def finish_inspection(job_id, filename, status, elapsed, result, error=None, *, checkpoint=None,
-                      notify=False, task_state=None):
+                      notify=False, task_state=None, verified_empty=None):
     # Completion and checkpoint advancement are committed in the same transaction.
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
-        if not db.execute('SELECT 1 FROM inspection_checkpoints WHERE filename=? AND active_job=?',
-                          (filename, job_id)).fetchone():
+        slot = db.execute('SELECT state FROM inspection_checkpoints WHERE filename=? AND active_job=?',
+                          (filename, job_id)).fetchone()
+        if not slot:
             return
+        if status == 'completed':
+            outcome = json.loads(result)
+            if checkpoint is None or not confirmed_window(checkpoint, json.loads(slot['state']), outcome, verified_empty):
+                status, error = 'failed', '本轮未通过独立核对，读取位置已保留'
+                outcome.update(agent_stage='failed', failure_stage='verifying')
+                result = json.dumps(outcome, ensure_ascii=False)
         status = complete_analysis(db, job_id, status, elapsed, result, error)
         if checkpoint is not None and status == 'completed':
             db.execute('UPDATE inspection_checkpoints SET state=? WHERE filename=?',
@@ -608,7 +689,7 @@ def inspect_file(job_id, path, config):
                 result['examples'] = []
                 finish_inspection(job_id, path.name, 'completed', round(time.monotonic() - started, 2),
                                   json.dumps(result, ensure_ascii=False), checkpoint=asdict(window.end),
-                                  task_state=task_state)
+                                  task_state=task_state, verified_empty=window)
                 return
             state['pending'] = asdict(window)
             with connect() as db:
@@ -880,11 +961,8 @@ def claim_due_inspection(now):
                 mark_scheduled_job(db, job_id, name, now, error, stage='source')
                 queued.remove(name)
                 continue
-            try:
-                config = {**task_settings(), 'mode': 'auto'}
-            except (HTTPException, OSError) as exc:
-                error = exc.detail if isinstance(exc, HTTPException) else '无法读取模型配置，请检查权限'
-                mark_scheduled_job(db, job_id, name, now, error, stage='config')
+            config = load_scheduled_config(db, job_id, name, now)
+            if config is None:
                 queued.remove(name)
                 continue
             if reserve_inspection(db, name, job_id):
@@ -907,7 +985,16 @@ def mark_scheduled_job(db, job_id, filename, now, error=None, *, stage=None):
                   WHERE id=1''', (now, filename, job_id))
 
 
-def catch_up_after_retry(job_id, path, config):
+def load_scheduled_config(db, job_id, filename, now):
+    try:
+        return {**task_settings(), 'mode': 'auto'}
+    except (HTTPException, OSError) as exc:
+        error = exc.detail if isinstance(exc, HTTPException) else '无法读取模型配置，请检查权限'
+        mark_scheduled_job(db, job_id, filename, now, error, stage='config')
+        return None
+
+
+def catch_up_after_retry(job_id, path):
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
         job = db.execute('SELECT status, result FROM analyses WHERE id=?', (job_id,)).fetchone()
@@ -918,24 +1005,27 @@ def catch_up_after_retry(job_id, path, config):
         schedule = read_schedule(db)
         if not schedule['enabled'] or not previous or previous['active_job']:
             return
+        now = time.time()
         try:
-            selected = discover_log_names(schedule, path.parent, time.time())
+            selected = discover_log_names(schedule, path.parent, now)
         except OSError:
             return
         if path.name not in selected or not has_unconfirmed_lines(path, json.loads(previous['state'])):
             return
         followup = uuid4().hex
-        if not reserve_inspection(db, path.name, followup):
+        config = load_scheduled_config(db, followup, path.name, now)
+        if config is None or not reserve_inspection(db, path.name, followup):
             return
-        mark_scheduled_job(db, followup, path.name, time.time())
+        mark_scheduled_job(db, followup, path.name, now)
     inspect_file(followup, path, config)
 
 
 def run_due_inspection():
     now = time.time()
     while work := claim_due_inspection(now):
-        inspect_file(*work)
-        catch_up_after_retry(*work)
+        job_id, path, config = work
+        inspect_file(job_id, path, config)
+        catch_up_after_retry(job_id, path)
 
 
 async def schedule_loop(stop, action):
