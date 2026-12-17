@@ -21,6 +21,7 @@ import DOMPurify from 'dompurify'
 import SegmentCoverage from './SegmentCoverage.vue'
 import RecognitionCoverage from './RecognitionCoverage.vue'
 import FeishuSend from './FeishuSend.vue'
+import PrivacyWarning from './PrivacyWarning.vue'
 import ReportRecordList from './ReportRecordList.vue'
 import ReportLogSnippet from './ReportLogSnippet.vue'
 import './analysis-report.css'
@@ -29,10 +30,12 @@ const props = defineProps({
   job: Object,
   linkedFinding: String,
   stopRequested: Boolean,
+  retryDisabled: Boolean,
+  retryUnredactedDestination: String,
   request: Function,
   settingsVersion: Number,
 })
-defineEmits(['stop'])
+defineEmits(['stop', 'retry-upload'])
 const job = toRef(props, 'job'),
   linkedFinding = toRef(props, 'linkedFinding')
 const result = computed(() => job.value.result)
@@ -210,6 +213,10 @@ const originalAnalysisHtml = computed(() =>
           </div>
         </div>
         <div class="report-actions">
+          <button v-if="job.upload_retained" class="primary" :disabled="retryDisabled" type="button"
+            @click="$emit('retry-upload')">
+            重新分析原文件
+          </button>
           <a v-if="evidenceReady" class="secondary" :href="projectUrl(`/api/analyses/${job.id}/evidence`)">
             <Download :size="16" />证据 ZIP
           </a>
@@ -231,11 +238,12 @@ const originalAnalysisHtml = computed(() =>
         </div>
       </dl>
     </div>
+    <PrivacyWarning v-if="job.upload_retained && retryUnredactedDestination" :destination="retryUnredactedDestination" />
     <p v-if="!active && result?.error_audit?.total" :class="result.error_audit.missing ? 'notice warn' : 'hint'">
       明确错误已核对 {{ result.error_audit.covered }} / {{ result.error_audit.total }} 条
       <template v-if="result.error_audit.missing">
         · 仍有 {{ result.error_audit.missing }} 条未确认，涉及原文第 {{ result.error_audit.lines.slice(0, 12).join('、') }}{{ result.error_audit.missing > 12 ? ' 等' : '' }} 行。
-        {{ evidenceReady ? '可下载证据 ZIP 查看原文。' : '证据尚未备份，请保留源文件。' }}
+        {{ evidenceReady ? '可下载证据 ZIP 查看原文。' : job.upload_retained ? '证据尚未备份，上传原文件已保留。' : '证据尚未备份，请保留源文件。' }}
       </template>
     </p>
     <details v-if="!active && result?.independent_audit?.format_issues" class="result-details">
@@ -301,6 +309,7 @@ const originalAnalysisHtml = computed(() =>
     <div v-else-if="job.status === 'failed' || job.status === 'cancelled'" class="panel report-failure">
       <strong>{{ job.status === 'cancelled' ? '分析已停止' : failureTitle }}</strong>
       <p v-if="job.error" :class="job.status === 'failed' ? 'error' : 'hint'" role="status">{{ job.error }}</p>
+      <p v-if="job.upload_retained" class="hint">上传原文件已保留，可以在本页重新分析。</p>
       <details v-if="job.result?.agents?.analysis" class="result-details">
         <summary>查看已完成的问题分析</summary>
         <div class="analysis-markdown" v-html="originalAnalysisHtml"></div>
@@ -337,6 +346,7 @@ const originalAnalysisHtml = computed(() =>
     <template v-else-if="result">
       <p class="notice warn" v-if="job.status === 'partial'">
         本次仅识别了部分日志，请查看处理详情。{{ job.error }}
+        <template v-if="job.upload_retained">上传原文件已保留，可以在本页重新分析。</template>
       </p>
       <p class="notice warn" v-if="agents?.recognition.note">{{ agents.recognition.note }}</p>
       <p class="notice warn" v-if="linkedFinding && agents && !findingsById.has(linkedFinding)">

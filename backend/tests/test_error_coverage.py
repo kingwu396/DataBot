@@ -76,16 +76,17 @@ class ErrorCoverageTests(unittest.TestCase):
         self.assertEqual([row['kind'] for row in alerts['deliveries']], ['inspection_failure'] * 6)
         self.sandbox.network.assert_called_once()
 
-    def test_failed_upload_keeps_errors_beyond_the_example_limit_after_cleanup(self):
+    def test_failed_upload_keeps_original_and_errors_beyond_the_example_limit(self):
         records = {n: fixture.log('同步失败', location=n) for n in range(1, 13)}
         for mode in ('raw', 'summary'):
             with self.subTest(mode=mode), patch.object(agents, 'call_model', return_value='{"findings":[]}'):
                 path = self.sandbox.root / f'{mode}.log'
-                path.write_text(''.join(records.values()))
+                original = ''.join(records.values()).encode()
+                path.write_bytes(original)
                 job = main.new_job(path.name)
                 main.process(job, path, True, {**fixture.CONFIG, 'mode': mode})
                 row = main.get_analysis(job)
-                self.assertFalse(path.exists())
+                self.assertEqual(path.read_bytes(), original)
                 self.assert_blocked(row, list(records))
                 self.assert_archive(row, records)
 

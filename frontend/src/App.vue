@@ -413,6 +413,20 @@ async function showResult(id, target = '') {
   if (location.hash !== '#' + reportPath()) go(reportPath())
   await poll(id)
 }
+async function retryUpload() {
+  if (!job.value?.upload_retained || busy.value || model.value?.dirty || project.value?.archived) return
+  const id = job.value.id
+  error.value = ''
+  busy.value = true
+  try {
+    await api(`/api/analyses/${id}/retry-upload`, { method: 'POST' })
+    finding.value = ''
+    await poll(id, true)
+  } catch (e) {
+    error.value = e.message
+    busy.value = false
+  }
+}
 async function stopAnalysis() {
   if (!job.value || !activeStatuses.includes(job.value.status) || stopRequested.value) return
   error.value = ''
@@ -707,9 +721,12 @@ onUnmounted(() => {
             :job="job"
             :linked-finding="finding"
             :stop-requested="stopRequested"
+            :retry-disabled="busy || model?.dirty || project?.archived"
+            :retry-unredacted-destination="model?.name && model.redact === false ? modelDestination : ''"
             :request="api"
             :settings-version="version"
             @stop="stopAnalysis"
+            @retry-upload="retryUpload"
           />
           <div class="empty panel" v-else><LoaderCircle class="spin" />正在加载分析记录…</div>
         </template>

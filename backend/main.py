@@ -56,6 +56,7 @@ EXCEPTION = re.compile(r"\b([A-Za-z_][\w.]*(?:Error|Exception))\b")
 LOGGER = logging.getLogger(__name__)
 SCHEDULE_POLL_SECONDS = 1
 ACTIVE_ANALYSIS = ('pending', 'running', 'recognizing', 'analyzing', 'rewriting', 'backing_up')
+RETRYABLE_UPLOAD = ('failed', 'partial')
 CANCELLED_MESSAGE = '用户停止了分析'
 analysis_events = {}
 analysis_events_lock = Lock()
@@ -63,6 +64,17 @@ analysis_events_lock = Lock()
 
 def data_dir():
     return projects.directory(DATA_DIR, projects.current.get())
+
+
+def upload_path(job_id):
+    return data_dir() / f'upload_{job_id}'
+
+
+def remove_upload(path):
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        LOGGER.warning('无法清理本机上传文件，请检查数据目录权限')
 
 
 def log_dir():
@@ -88,12 +100,14 @@ def initialize_workspace():
         db.execute("""CREATE TABLE IF NOT EXISTS analyses (
             id TEXT PRIMARY KEY, filename TEXT NOT NULL, status TEXT NOT NULL,
             created_at TEXT NOT NULL, elapsed REAL, result TEXT, error TEXT,
-            trigger TEXT NOT NULL DEFAULT 'manual', archived INTEGER NOT NULL DEFAULT 0)""")
+            trigger TEXT NOT NULL DEFAULT 'manual', archived INTEGER NOT NULL DEFAULT 0, upload_mode TEXT)""")
         columns = {column['name'] for column in db.execute('PRAGMA table_info(analyses)')}
         if 'trigger' not in columns:
             db.execute("ALTER TABLE analyses ADD COLUMN trigger TEXT NOT NULL DEFAULT 'manual'")
         if 'archived' not in columns:
             db.execute('ALTER TABLE analyses ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
+        if 'upload_mode' not in columns:
+            db.execute('ALTER TABLE analyses ADD COLUMN upload_mode TEXT')
         db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("""CREATE TABLE IF NOT EXISTS inspection_checkpoints (
             filename TEXT PRIMARY KEY, state TEXT NOT NULL, active_job TEXT)""")
@@ -130,6 +144,9 @@ def initialize_workspace():
         for row in db.execute("SELECT id, elapsed, result FROM analyses WHERE status='stopping'").fetchall():
             complete_analysis(db, row['id'], 'cancelled', row['elapsed'], row['result'])
         db.execute('UPDATE inspection_checkpoints SET active_job=NULL WHERE active_job IS NOT NULL')
+        released_uploads = db.execute("SELECT id FROM analyses WHERE upload_mode IS NOT NULL AND status IN ('completed', 'cancelled')").fetchall()
+    for row in released_uploads:
+        remove_upload(upload_path(row['id']))
     profile = load_settings()['profiles']['openai']
     if profile['model'] and profile['base_url']:
         try:
@@ -309,7 +326,8 @@ def track_analysis(worker):
         finally:
             stop_event.reset(token)
             with analysis_events_lock:
-                analysis_events.pop(job_id, None)
+                if analysis_events.get(job_id) is event:
+                    analysis_events.pop(job_id)
     return run
 
 
@@ -392,6 +410,7 @@ def process(job_id, path, delete_after, config, inspection=None):
     deadline = start + TOTAL_SECONDS
     window = inspection.snapshot.window if inspection else None
     result = {}
+    committed_status = None
     error_lines = []
     continuity = (TaskContinuity(inspection.source.name, window.first_line, inspection.task_state or {}, redact_sample)
                   if window else None)
@@ -457,6 +476,7 @@ def process(job_id, path, delete_after, config, inspection=None):
         return json.dumps(display, ensure_ascii=False)
 
     def finish(status, error=None):
+        nonlocal committed_status
         elapsed = round(time.monotonic() - start, 2)
         if inspection:
             finish_inspection(job_id, inspection.source.name, status, elapsed, result_json(), error,
@@ -467,7 +487,8 @@ def process(job_id, path, delete_after, config, inspection=None):
         else:
             with connect() as db:
                 db.execute('BEGIN IMMEDIATE')
-                complete_analysis(db, job_id, status, elapsed, result_json(), error)
+                saved_status = complete_analysis(db, job_id, status, elapsed, result_json(), error)
+            committed_status = saved_status
 
     try:
         check_cancelled()
@@ -585,13 +606,13 @@ def process(job_id, path, delete_after, config, inspection=None):
         result['agent_stage'] = 'failed'
         finish('failed', message)
     finally:
-        if delete_after:
-            path.unlink(missing_ok=True)
+        if delete_after and committed_status in ('completed', 'cancelled'):
+            remove_upload(path)
 
 
-def insert_job(db, job_id, filename, trigger='manual'):
-    db.execute("INSERT INTO analyses(id,filename,status,created_at,trigger) VALUES(?,?,?,?,?)",
-               (job_id, filename, "pending", datetime.now(timezone.utc).isoformat(), trigger))
+def insert_job(db, job_id, filename, trigger='manual', *, upload_mode=None):
+    db.execute("INSERT INTO analyses(id,filename,status,created_at,trigger,upload_mode) VALUES(?,?,?,?,?,?)",
+               (job_id, filename, "pending", datetime.now(timezone.utc).isoformat(), trigger, upload_mode))
 
 
 def reserve_inspection(db, filename, job_id):
@@ -1122,6 +1143,8 @@ async def upload(file: UploadFile = File(...), mode: Annotated[AnalysisMode, For
     name = Path(file.filename or "").name
     if not name.lower().endswith((".log", ".txt")):
         raise HTTPException(400, "请选择 .log 或 .txt 文件")
+    job_id = uuid4().hex
+    path = upload_path(job_id)
     size = 0
     temp_path = None
     try:
@@ -1132,21 +1155,29 @@ async def upload(file: UploadFile = File(...), mode: Annotated[AnalysisMode, For
                 if size > MAX_UPLOAD:
                     raise HTTPException(413, "文件超过 300 MiB")
                 temp.write(chunk)
-        job_id = new_job(name)
-        asyncio.create_task(asyncio.to_thread(process, job_id, temp_path, True, config))
-        return {"id": job_id}
+        temp_path.replace(path)
+        with connect() as db:
+            insert_job(db, job_id, name, upload_mode=mode)
     except BaseException:
         if temp_path:
-            temp_path.unlink(missing_ok=True)
+            remove_upload(temp_path)
+        remove_upload(path)
         raise
     finally:
         await file.close()
+    asyncio.create_task(asyncio.to_thread(process, job_id, path, True, config))
+    return {'id': job_id}
 
 
 def serialize(row):
     result = dict(row)
     result["result"] = json.loads(result["result"]) if result["result"] else None
     result['archived'] = bool(result['archived'])
+    mode = result.pop('upload_mode')
+    result['upload_retained'] = False
+    if mode is not None and result['status'] in RETRYABLE_UPLOAD and not result['archived']:
+        path = upload_path(result['id'])
+        result['upload_retained'] = not path.is_symlink() and path.is_file()
     return result
 
 
@@ -1163,7 +1194,8 @@ def delete_analyses(request: DeleteAnalysesRequest):
     placeholders = ','.join('?' for _ in ids)
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
-        rows = db.execute(f'SELECT status FROM analyses WHERE archived=0 AND id IN ({placeholders})', ids).fetchall()
+        rows = db.execute(f'SELECT id, status, upload_mode FROM analyses WHERE archived=0 AND id IN ({placeholders})',
+                          ids).fetchall()
         if len(rows) != len(ids):
             raise HTTPException(404, '部分记录已移出历史或不存在，请刷新后重试')
         if any(row['status'] not in ('completed', 'partial', 'failed', 'cancelled') for row in rows):
@@ -1181,6 +1213,9 @@ def delete_analyses(request: DeleteAnalysesRequest):
                        WHERE status <> 'cancelled' AND instr(text, '?analysis=' || analyses.id) > 0)
             )''', ids).rowcount
         deleted = db.execute(f'DELETE FROM analyses WHERE archived=0 AND id IN ({placeholders})', ids).rowcount
+    for row in rows:
+        if row['upload_mode'] is not None:
+            remove_upload(upload_path(row['id']))
     return {'deleted': deleted, 'archived': archived}
 
 
@@ -1191,6 +1226,25 @@ def get_analysis(job_id: str):
     if not row:
         raise HTTPException(404, "分析任务不存在")
     return serialize(row)
+
+
+@app.post('/api/analyses/{job_id}/retry-upload', status_code=202)
+async def retry_upload(job_id: str):
+    with connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT id, status, upload_mode FROM analyses WHERE id=? AND archived=0', (job_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, '分析任务不存在')
+        if row['upload_mode'] is None or row['status'] not in RETRYABLE_UPLOAD:
+            raise HTTPException(409, '仅失败或部分完成的上传任务可以重新分析')
+        path = upload_path(row['id'])
+        if path.is_symlink() or not path.is_file():
+            raise HTTPException(404, '找不到保留的原文，请重新上传日志')
+        config = {**task_settings(), 'mode': row['upload_mode']}
+        db.execute("UPDATE analyses SET status='pending', created_at=?, elapsed=NULL, result=NULL, error=NULL WHERE id=?",
+                   (datetime.now(timezone.utc).isoformat(), job_id))
+    asyncio.create_task(asyncio.to_thread(process, job_id, path, True, config))
+    return {'id': job_id}
 
 
 @app.post('/api/analyses/{job_id}/stop')
