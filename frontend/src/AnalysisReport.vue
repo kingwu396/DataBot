@@ -178,6 +178,7 @@ const failureTitle = computed(
   () =>
     ({
       backing_up: '异常证据备份未完成',
+      source_unavailable: '旧日志不可用',
       verifying: '巡检位置未确认',
     })[job.value?.result?.failure_stage] || '分析未完成',
 )
@@ -261,7 +262,7 @@ const originalAnalysisHtml = computed(() =>
         {{ job.result.inspection.reset_reason }}，本轮从文件开头读取。
       </p>
       <p v-if="!job.result.inspection.no_new_data">
-        {{ job.result.inspection.retry ? '重试范围' : '本轮增量范围' }}为原文第
+        {{ result.failure_stage === 'source_unavailable' ? '未确认范围' : result.inspection.retry ? '重试范围' : '本轮增量范围' }}为原文第
         {{ job.result.inspection.first_line.toLocaleString() }}～{{
           job.result.inspection.last_line.toLocaleString()
         }}

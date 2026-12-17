@@ -165,6 +165,7 @@ def inspection_outcome(db, job_id, filename, status, now, *, stage=None, error='
         reason = '达到时限'
     else:
         reason = {'backing_up': '证据归档', 'config': '巡检配置', 'source': '日志读取',
+                  'source_unavailable': '旧日志不可用',
                   'verifying': '日志读取', 'running': '日志读取', None: '日志读取'}.get(stage, '模型调用')
     target = config['target']
     updated = db.execute('''INSERT INTO inspection_alert_throttle VALUES (?,?,?,?)
@@ -176,14 +177,21 @@ def inspection_outcome(db, job_id, filename, status, now, *, stage=None, error='
 
 
 def collect_inspection_failures(db, config, profile):
-    reminders = db.execute('''SELECT * FROM inspection_alert_inputs WHERE target=?
-        ORDER BY discovered_at,rowid LIMIT 20''', (config['target'],)).fetchall()
+    reminders = db.execute('''SELECT i.*, CASE WHEN i.reason='旧日志不可用'
+                                THEN json_extract(a.result, '$.inspection') END AS missing_range
+        FROM inspection_alert_inputs i LEFT JOIN analyses a ON a.id=i.analysis_id
+        WHERE i.target=? ORDER BY i.discovered_at,i.rowid LIMIT 20''', (config['target'],)).fetchall()
     for row in reminders:
         project = feishu.plain_field(profile['project'], 80, config['redact'])
         filename = feishu.plain_field(row['filename'], 160, config['redact'])
         text = (f"DataBot 巡检失败\n项目：{project}\n日志：{filename}\n类别：{row['reason']}\n"
                 f"发现时间：{clock_text(row['discovered_at'])}（北京时间）\n"
                 "这轮日志未确认，请打开巡检结果查看原因和待重试范围。")
+        if row['missing_range']:
+            scope = json.loads(row['missing_range'])
+            first, last = scope['first_line'], scope['last_line']
+            line_range = str(first) if first == last else f'{first}～{last}'
+            text += f'\n未确认范围：原文第 {line_range} 行'
         if link := feishu.result_link(row['analysis_id']):
             text += f'\n查看巡检结果：{link}'
         queue(db, 'inspection_failure', {'target': config['target'], 'target_group': profile['group']},

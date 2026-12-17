@@ -35,7 +35,7 @@ from incremental import (Checkpoint, Snapshot, Window, changed, check_time, comp
                          original_coordinates, snapshot, verify)
 from inspection_audit import InspectionAudit
 from inspection_schedule import (AnalysisMode, ScheduleSettings, configure_schedule, init_schedule,
-                                 discover_log_names, next_scheduled_run, read_schedule, schedule_view)
+                                 discover_log_names, matching_log_names, next_scheduled_run, read_schedule, schedule_view)
 from log_preview import FAILURE, source_identity
 from log_quality import BusinessObservations
 from model_agents import TOTAL_SECONDS, call_model, list_models, redact_sample, run_agents, validate_base_url
@@ -662,16 +662,19 @@ def finish_inspection(job_id, filename, status, elapsed, result, error=None, *, 
                           (filename, job_id)).fetchone()
         if not slot:
             return
+        state = json.loads(slot['state'])
         if status == 'completed':
             outcome = json.loads(result)
-            if checkpoint is None or not confirmed_window(checkpoint, json.loads(slot['state']), outcome, verified_empty):
+            if checkpoint is None or not confirmed_window(checkpoint, state, outcome, verified_empty):
                 status, error = 'failed', '本轮未通过独立核对，读取位置已保留'
                 outcome.update(agent_stage='failed', failure_stage='verifying')
                 result = json.dumps(outcome, ensure_ascii=False)
         status = complete_analysis(db, job_id, status, elapsed, result, error)
         if checkpoint is not None and status == 'completed':
+            state.pop('pending', None)
+            state.update(checkpoint=checkpoint, task_state=task_state or {})
             db.execute('UPDATE inspection_checkpoints SET state=? WHERE filename=?',
-                       (json.dumps({'checkpoint': checkpoint, 'task_state': task_state or {}}, ensure_ascii=False), filename))
+                       (json.dumps(state, ensure_ascii=False), filename))
         db.execute('UPDATE inspection_checkpoints SET active_job=NULL WHERE filename=?', (filename,))
         now = time.time()
         if status == 'completed' and notify:
@@ -688,11 +691,14 @@ def inspect_file(job_id, path, config):
     try:
         check_cancelled()
         with connect() as db:
-            row = db.execute('SELECT state FROM inspection_checkpoints WHERE filename=? AND active_job=?',
+            row = db.execute('''SELECT c.state, a.trigger FROM inspection_checkpoints c
+                                JOIN analyses a ON a.id=c.active_job WHERE c.filename=? AND c.active_job=?''',
                              (path.name, job_id)).fetchone()
         if not row:
             raise RuntimeError('巡检任务已中断')
         state = json.loads(row['state'])
+        if state.get('pending'):
+            result['inspection'] = Window.from_json(state['pending']).details(True)
         with TemporaryDirectory(dir=data_dir(), prefix='inspection_') as directory:
             local_path = Path(directory) / 'range.log'
             selected = snapshot(path, local_path, state, deadline)
@@ -702,7 +708,24 @@ def inspect_file(job_id, path, config):
             task_state = (state.get('task_state') or {}) if (
                 saved and not window.reset and saved['offset'] == window.begin
                 and saved['next_line'] == window.first_line) else {}
-            if window.begin == window.end.offset:
+            empty = window.begin == window.end.offset
+            displaced = state.pop('pending', None) if window.reset and not selected.retry else None
+            if displaced:
+                state.setdefault('unavailable_ranges', []).append(displaced)
+            if not empty:
+                state['pending'] = asdict(window)
+            if displaced or not empty:
+                with connect() as db:
+                    saved = db.execute('UPDATE inspection_checkpoints SET state=? WHERE filename=? AND active_job=?',
+                                       (json.dumps(state), path.name, job_id))
+                    if not saved.rowcount:
+                        raise RuntimeError('巡检任务已中断')
+                    if displaced:
+                        record_inspection_failure(db, uuid4().hex, path.name, time.time(),
+                                                  f'{window.reset}，旧范围仍未确认', stage='source_unavailable',
+                                                  pending=displaced, trigger=row['trigger'])
+                    db.execute('UPDATE analyses SET result=? WHERE id=?', (json.dumps(result, ensure_ascii=False), job_id))
+            if empty:
                 verify(path, window, deadline)
                 check_time(deadline)
                 result['inspection']['no_new_data'] = True
@@ -712,13 +735,6 @@ def inspect_file(job_id, path, config):
                                   json.dumps(result, ensure_ascii=False), checkpoint=asdict(window.end),
                                   task_state=task_state, verified_empty=window)
                 return
-            state['pending'] = asdict(window)
-            with connect() as db:
-                saved = db.execute('UPDATE inspection_checkpoints SET state=? WHERE filename=? AND active_job=?',
-                                   (json.dumps(state), path.name, job_id))
-                if not saved.rowcount:
-                    raise RuntimeError('巡检任务已中断')
-                db.execute('UPDATE analyses SET result=? WHERE id=?', (json.dumps(result, ensure_ascii=False), job_id))
             process(job_id, local_path, False, config, Inspection(path, selected, started, task_state))
     except AnalysisCancelled:
         finish_inspection(job_id, path.name, 'cancelled', round(time.monotonic() - started, 2),
@@ -963,9 +979,13 @@ def claim_due_inspection(now):
             except (HTTPException, OSError):
                 names, failure = [], '无法读取项目日志目录'
             next_run = next_scheduled_run(schedule, now)
-            queued = [name for name in names if fixed or has_unconfirmed_lines(
+            found = set(names)
+            unconfirmed = (name for name, row in active.items() if name not in found and not row['active_job']
+                           and json.loads(row['state']).get('pending'))
+            missing = matching_log_names(schedule, unconfirmed, now)
+            queued = missing + [name for name in names if fixed or has_unconfirmed_lines(
                 directory / name, json.loads(active[name]['state']) if name in active else {})]
-            if failure:
+            if failure and not missing:
                 job_id = uuid4().hex
                 label = schedule['filename'] if fixed else (schedule['pattern'] or '日期日志')
                 mark_scheduled_job(db, job_id, label, now, failure, stage='source')
@@ -979,7 +999,12 @@ def claim_due_inspection(now):
                 path = log_path(name)
             except (HTTPException, OSError) as exc:
                 error = exc.detail if isinstance(exc, HTTPException) else '无法读取日志或模型配置，请检查权限'
-                mark_scheduled_job(db, job_id, name, now, error, stage='source')
+                pending = json.loads(active[name]['state']).get('pending') if name in active else None
+                if pending:
+                    mark_scheduled_job(db, job_id, name, now, '旧日志找不到或暂不可读，原范围仍未确认',
+                                       stage='source_unavailable', pending=pending)
+                else:
+                    mark_scheduled_job(db, job_id, name, now, error, stage='source')
                 queued.remove(name)
                 continue
             config = load_scheduled_config(db, job_id, name, now)
@@ -996,12 +1021,21 @@ def claim_due_inspection(now):
         return work
 
 
-def mark_scheduled_job(db, job_id, filename, now, error=None, *, stage=None):
-    insert_job(db, job_id, filename, trigger='scheduled')
+def record_inspection_failure(db, job_id, filename, now, error, *, stage, pending=None, trigger='scheduled'):
+    insert_job(db, job_id, filename, trigger=trigger)
+    result = {'failure_stage': stage}
+    if pending:
+        result['inspection'] = Window.from_json(pending).details(True)
+    db.execute("UPDATE analyses SET status='failed', elapsed=0, error=?, result=? WHERE id=?",
+               (error, json.dumps(result, ensure_ascii=False), job_id))
+    alerts.inspection_outcome(db, job_id, filename, 'failed', now, stage=stage, error=error)
+
+
+def mark_scheduled_job(db, job_id, filename, now, error=None, *, stage=None, pending=None):
     if error:
-        db.execute("UPDATE analyses SET status='failed', elapsed=0, error=?, result=? WHERE id=?",
-                   (error, json.dumps({'failure_stage': stage}), job_id))
-        alerts.inspection_outcome(db, job_id, filename, 'failed', now, stage=stage, error=error)
+        record_inspection_failure(db, job_id, filename, now, error, stage=stage, pending=pending)
+    else:
+        insert_job(db, job_id, filename, trigger='scheduled')
     db.execute('''UPDATE inspection_schedule SET last_started_at=?, last_filename=?, last_job_id=?
                   WHERE id=1''', (now, filename, job_id))
 

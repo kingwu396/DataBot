@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 
@@ -9,6 +10,17 @@ from test_alerts import AlertTestSupport, CONFIG, START, fake_model, log
 
 
 class InspectionFailureTests(AlertTestSupport, unittest.TestCase):
+    def checkpoint(self, filename):
+        with main.connect() as db:
+            row = db.execute('SELECT state, active_job FROM inspection_checkpoints WHERE filename=?',
+                             (filename,)).fetchone()
+        self.assertIsNone(row['active_job'])
+        return json.loads(row['state'])
+
+    def run_due(self):
+        with patch.object(main, 'task_settings', return_value=CONFIG), patch.object(main.time, 'time', return_value=self.now):
+            main.run_due_inspection()
+
     def assert_notified(self, row, reason, count=1):
         self.tick()
         self.assertEqual(self.network.call_count, count)
@@ -92,6 +104,85 @@ class InspectionFailureTests(AlertTestSupport, unittest.TestCase):
         missing_file = main.history()[0]
         self.assertEqual((missing_file['trigger'], missing_file['status']), ('scheduled', 'failed'))
         self.assert_notified(missing_file, '日志读取', count=2)
+
+    def test_rotated_pending_file_notifies_and_does_not_block_matching_new_logs(self):
+        for source, old_name, new_name in (
+            ('date', '2026-12-09.log', '2026-12-10.log'),
+            ('pattern', 'predict-old.log', 'predict-new.log'),
+        ):
+            with self.subTest(source=source):
+                expected_deliveries = self.network.call_count + 1
+                self.configure(enabled=False)
+                self.log = self.root / old_name
+                first = log('第一个范围已确认', 'INFO').encode()
+                self.assertEqual(self.inspect(first.decode())['status'], 'completed')
+                self.fail_model('模拟模型故障', log('这个范围还未确认', 'INFO'))
+                retained = self.checkpoint(old_name)
+                rotated = self.log.rename(self.log.with_suffix('.log.1'))
+                new = self.root / new_name
+                new.write_text(log('新文件开始', 'INFO'))
+                self.configure()
+                with patch.object(main, 'task_settings', return_value=CONFIG), patch.object(main.time, 'time', return_value=self.now):
+                    main.save_inspection_schedule(main.ScheduleSettings(enabled=True, source_mode=source,
+                        pattern='predict-*.log' if source == 'pattern' else '', frequency='interval', interval_minutes=5))
+                main.initialize_workspace()
+                self.now += 300
+                self.run_due()
+
+                failed, = [row for row in main.history() if row['filename'] == old_name and row['trigger'] == 'scheduled']
+                self.assertEqual((failed['status'], failed['result']['failure_stage']), ('failed', 'source_unavailable'))
+                scope = failed['result']['inspection']
+                self.assertEqual((scope['first_line'], scope['last_line'], scope['start_byte']), (2, 2, len(first)))
+                self.assertEqual(self.checkpoint(old_name), retained)
+                completed, = [row for row in main.history() if row['filename'] == new_name]
+                self.assertEqual(completed['status'], 'completed', completed['error'])
+                self.assertEqual(self.checkpoint(new_name)['checkpoint']['offset'], new.stat().st_size)
+                self.assert_notified(failed, '旧日志不可用', count=expected_deliveries)
+                self.assertIn('未确认范围：原文第 2 行', self.sent_text())
+
+                self.now += 300
+                self.run_due()
+                self.tick()
+                self.assertEqual(self.network.call_count, expected_deliveries)
+                self.assertEqual(self.checkpoint(old_name), retained)
+
+                rotated.rename(self.log)
+                self.now += 300
+                self.run_due()
+                retried = main.history()[0]
+                self.assertEqual((retried['filename'], retried['status']), (old_name, 'completed'))
+                self.assertTrue(retried['result']['inspection']['retry'])
+                self.assertNotIn('pending', self.checkpoint(old_name))
+
+                self.log.rename(rotated)
+                self.now += 300
+                self.run_due()
+                self.tick()
+                self.assertEqual(main.history()[0]['id'], retried['id'])
+                self.assertEqual(self.network.call_count, expected_deliveries)
+
+    def test_same_name_replacement_keeps_old_range_unconfirmed_and_inspects_new_file(self):
+        self.assertEqual(self.inspect(log('旧文件已确认的首行', 'INFO'))['status'], 'completed')
+        self.fail_model('模拟模型故障', log('旧文件待确认的下一行', 'INFO'))
+        old = self.checkpoint(self.log.name)
+        self.log.rename(self.log.with_suffix('.log.1'))
+        new = log('同名新文件原文', 'INFO').encode()
+        self.log.write_bytes(new)
+        self.configure()
+
+        self.inspect(scheduled=True)
+        completed = main.get_analysis(main.get_inspection_schedule()['last_run']['job_id'])
+        self.assertEqual(completed['status'], 'completed', completed['error'])
+        self.assertEqual(completed['result']['inspection']['first_line'], 1)
+        current = self.checkpoint(self.log.name)
+        self.assertEqual(current['checkpoint']['offset'], len(new))
+        self.assertEqual(current['unavailable_ranges'], [old['pending']])
+        self.assertNotIn('pending', current)
+        failed, = [row for row in main.history() if (row['result'] or {}).get('failure_stage') == 'source_unavailable']
+        self.assertEqual(failed['status'], 'failed')
+        self.assertEqual(failed['result']['inspection']['first_line'], 2)
+        self.assert_notified(failed, '旧日志不可用')
+        self.assertIn('未确认范围：原文第 2 行', self.sent_text())
 
     def test_snapshot_deadline_reports_timeout(self):
         self.configure()

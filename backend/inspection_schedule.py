@@ -51,6 +51,15 @@ def date_log_matches(filename, latest_date):
     return day.isoformat() == stem and day <= latest_date
 
 
+def matching_log_names(schedule, names, now):
+    if schedule['source_mode'] == 'fixed':
+        return [name for name in names if name == schedule['filename']]
+    if schedule['source_mode'] == 'date':
+        latest_date = datetime.fromtimestamp(now, TIME_ZONE).date()
+        return sorted(name for name in names if name.endswith('.log') and date_log_matches(name, latest_date))
+    return sorted(name for name in names if fnmatchcase(name, schedule['pattern']))
+
+
 def discover_log_names(schedule, directory: Path, now: float) -> list[str]:
     if schedule['source_mode'] == 'fixed':
         return [schedule['filename']]
@@ -62,10 +71,7 @@ def discover_log_names(schedule, directory: Path, now: float) -> list[str]:
                      if entry.name.endswith('.log') and entry.is_file(follow_symlinks=False)]
     except FileNotFoundError:
         return []
-    if schedule['source_mode'] == 'date':
-        latest_date = datetime.fromtimestamp(now, TIME_ZONE).date()
-        return sorted(name for name in names if date_log_matches(name, latest_date))
-    return sorted(name for name in names if fnmatchcase(name, schedule['pattern']))
+    return matching_log_names(schedule, names, now)
 
 
 def next_daily_run(run_time, now):
