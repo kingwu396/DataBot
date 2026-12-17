@@ -159,7 +159,9 @@ def snapshot(path: Path, destination: Path, state, deadline):
         check_path(source, path)
         if changed(source, current):
             raise SourceChanged('复制待巡检日志时源文件发生变化')
-        return Snapshot(Window(begin, first_line, current, digest, pending.reset if pending else reset), pending is not None)
+        if pending:
+            return Snapshot(pending, True)
+        return Snapshot(Window(begin, first_line, current, digest, reset), False)
 
 
 @dataclass(frozen=True)
@@ -186,7 +188,7 @@ def original_coordinates(value, window):
         return value
     lines = {'line', 'start_line', 'first_ref_line', 'last_ref_line',
              'source_line', 'zero_line', 'positive_line', 'record_line'}
-    line_lists = {'lines', 'review_lines', 'cited_lines', 'basis_lines'}
+    line_lists = {'lines', 'error_lines', 'review_lines', 'cited_lines', 'basis_lines'}
     offsets = {'start_byte', 'end_byte', 'unprocessed_from'}
     translated = {}
     for key, item in value.items():

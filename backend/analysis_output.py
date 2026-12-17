@@ -10,8 +10,9 @@ ANALYSIS_STAGES = ('数据同步', '数据校验', '数据处理', '训练', '�
 ISSUE_REFERENCE = re.compile(r'(?<![A-Za-z0-9])F\d+(?![A-Za-z0-9])')
 
 
-def analysis_inputs(findings, line_offset, entry_budget):
+def analysis_inputs(findings, line_offset, entry_budget, *, prior_records=()):
     inputs = []
+    prior_by_line = {record['current']['original_line']: record for record in prior_records}
     by_task = defaultdict(list)
     for finding in findings:
         entry = {key: finding[key] for key in ('id', 'kind', 'severity', 'summary', 'evidence', 'error_record_count')}
@@ -40,6 +41,17 @@ def analysis_inputs(findings, line_offset, entry_budget):
                 snippets.pop()
             if not snippets:
                 del entry['review_records']
+        prior = [prior_by_line[line] for line in entry['lines'] if line in prior_by_line]
+        if prior:
+            entry['prior_task_records'] = [
+                {'relation': record['relation'], 'previous_state': record['previous']['state'],
+                 'previous_text': record['previous']['text'], 'current_line': record['current']['original_line']}
+                for record in prior[:2]
+            ]
+            while entry['prior_task_records'] and len(dumps(entry, ensure_ascii=False).encode()) > entry_budget:
+                entry['prior_task_records'].pop()
+            if not entry['prior_task_records']:
+                del entry['prior_task_records']
         inputs.append(entry)
         if (scope := finding.get('task_scope')) is not None:
             by_task[scope].append(entry)

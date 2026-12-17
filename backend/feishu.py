@@ -29,12 +29,15 @@ ERRORS = {
 }
 
 
-def result_link(job_id, finding_id):
-    if re.fullmatch(r'[0-9a-f]{32}', str(job_id)) and re.fullmatch(r'F[0-9]+', str(finding_id)):
-        project = projects.current.get()
-        suffix = '' if project == projects.DEFAULT else f'&project={project}'
-        return f'http://127.0.0.1:5173/?analysis={job_id}&finding={finding_id}{suffix}'
-    return ''
+def result_link(job_id, finding_id=None):
+    if not re.fullmatch(r'[0-9a-f]{32}', str(job_id)):
+        return ''
+    if finding_id is not None and not re.fullmatch(r'F[0-9]+', str(finding_id)):
+        return ''
+    project = projects.current.get()
+    finding = '' if finding_id is None else f'&finding={finding_id}'
+    suffix = '' if project == projects.DEFAULT else f'&project={project}'
+    return f'http://127.0.0.1:5173/?analysis={job_id}{finding}{suffix}'
 
 
 class PreviewRequest(BaseModel):

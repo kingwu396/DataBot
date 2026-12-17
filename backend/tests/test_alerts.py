@@ -46,7 +46,7 @@ def fake_model(_config, system, user, _timeout):
     ]})
 
 
-class AlertTests(unittest.TestCase):
+class AlertTestSupport:
     def setUp(self):
         resources = ExitStack()
         self.addCleanup(resources.close)
@@ -106,6 +106,8 @@ class AlertTests(unittest.TestCase):
         with patch.object(main.time, 'time', return_value=self.now):
             return main.recover_alert(case['id'], main.RecoveryRequest(occurrences=case['occurrences']))
 
+
+class AlertTests(AlertTestSupport, unittest.TestCase):
     def test_merge_repeated_records_across_manual_and_scheduled_windows(self):
         self.assertFalse(main.get_alerts()['enabled'])
         self.configure()
@@ -141,7 +143,7 @@ class AlertTests(unittest.TestCase):
             log('同一条同步失败记录', location=201),
             log('同一条同步失败记录', location=201),
             log('缓存即将到期', 'WARNING'),
-            log('待核对输入条数'),
+            log('待核对输入条数', 'WARNING'),
         )
         self.assertEqual(row['status'], 'completed', row['error'])
         preview = main.preview_feishu(row['id'], feishu.PreviewRequest())
@@ -199,12 +201,25 @@ class AlertTests(unittest.TestCase):
 
     def test_upgrade_recover_and_reopen(self):
         self.configure()
-        message = '关键同步任务整体失败'
+        message = '同步失败'
+
+        def severe_failure():
+            def model(config, system, user, timeout):
+                if system.startswith(model_agents.IDENTIFY_SYSTEM):
+                    refs = re.findall(r'\[(B\d+)\]', user)
+                    return json.dumps({'findings': [{'refs': refs, 'summary': '关键同步任务整体失败',
+                                                    'kind': '明确错误', 'severity': '严重'}]})
+                return fake_model(config, system, user, timeout)
+
+            with patch.object(model_agents, 'call_model', model):
+                self.inspect(log(message, 'CRITICAL') + '关键同步任务整体失败\n')
+
         self.inspect(log(message))
         self.tick()
         self.network.assert_not_called()
         case, = main.get_alerts()['cases']
-        self.inspect(log(message, 'CRITICAL'))
+        self.assertEqual(case['severity'], '一般')
+        severe_failure()
         self.tick(2)
         updated, = main.get_alerts()['cases']
         self.assertEqual((updated['id'], updated['severity'], updated['occurrences']), (case['id'], '严重', 2))
@@ -216,7 +231,7 @@ class AlertTests(unittest.TestCase):
         self.assertIn('已人工确认恢复', self.sent_text())
         with self.assertRaises(HTTPException):
             self.recover(updated)
-        self.inspect(log(message, 'CRITICAL'))
+        severe_failure()
         self.tick(1)
         self.assertIn('严重告警', self.sent_text())
         cases = main.get_alerts()['cases']
@@ -358,9 +373,10 @@ class AlertTests(unittest.TestCase):
         for status in ('partial', 'failed'):
             job = main.new_job(self.log.name, incremental=True)
             main.finish_inspection(job, self.log.name, status, 1, '{}')
+        with main.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM alert_inputs').fetchone()[0], 0)
         self.tick()
         self.assertEqual(main.get_alerts()['cases'], [])
-        self.network.assert_not_called()
 
     def test_same_location_can_hold_two_different_errors(self):
         self.configure()

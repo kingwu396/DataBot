@@ -8,8 +8,11 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from pydantic import ValidationError
+
 import main
 import model_agents
+import projects
 from inspection_schedule import ScheduleSettings, TIME_ZONE
 
 
@@ -19,6 +22,15 @@ def at(day, hour, minute=0):
 
 def log_line(marker):
     return f'2026-12-06 09:58:00 sync.py[line:10] INFO: {marker}\n'
+
+
+def append_log(path, marker):
+    with path.open('a') as source:
+        source.write(log_line(marker))
+
+
+def scheduled_runs():
+    return [row for row in reversed(main.history()) if row['trigger'] == 'scheduled']
 
 
 class InspectionScheduleTests(unittest.IsolatedAsyncioTestCase):
@@ -49,7 +61,8 @@ class InspectionScheduleTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
 
     async def test_daily_trigger_uses_checkpoint_and_pause_survives_restart(self):
-        self.assertEqual(main.save_inspection_schedule(self.settings)['next_run_at'], at(6, 9))
+        saved = main.save_inspection_schedule(self.settings)
+        self.assertEqual((saved['frequency'], saved['next_run_at']), ('daily', at(6, 9)))
         async with main.lifespan(main.app):
             manual = main.new_job(self.log.name, incremental=True)
             self.clock.time.return_value = at(6, 9)
@@ -70,6 +83,50 @@ class InspectionScheduleTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(main.get_inspection_schedule()['enabled'])
             self.assertIsNone(main.get_inspection_schedule()['next_run_at'])
             self.assertEqual(main.get_inspection_schedule()['last_run'], run)
+
+    async def test_interval_survives_restart_and_coalesces_missed_runs(self):
+        settings = ScheduleSettings(enabled=True, filename=self.log.name, frequency='interval', interval_minutes=5)
+        self.assertEqual(main.save_inspection_schedule(settings)['next_run_at'], at(6, 9, 4))
+        self.clock.time.return_value = at(6, 9, 3)
+        self.assertEqual(main.save_inspection_schedule(settings)['next_run_at'], at(6, 9, 4))
+        main.run_due_inspection()
+        self.assertEqual(scheduled_runs(), [])
+
+        self.clock.time.return_value = at(6, 9, 13)
+        async with main.lifespan(main.app):
+            await self.wait_for_run('completed')
+        main.run_due_inspection()
+        self.assertEqual(len(scheduled_runs()), 1)
+        self.assertEqual(main.get_inspection_schedule()['next_run_at'], at(6, 9, 18))
+
+        append_log(self.log, 'next-interval')
+        self.clock.time.return_value = at(6, 9, 18)
+        main.run_due_inspection()
+        _, second_run = scheduled_runs()
+        self.assertEqual(second_run['result']['inspection']['first_line'], 2)
+        self.assertEqual(main.get_inspection_schedule()['next_run_at'], at(6, 9, 23))
+
+    async def test_multiple_daily_times_are_sorted_and_roll_over_at_midnight(self):
+        settings = ScheduleSettings(enabled=True, filename=self.log.name, frequency='times',
+                                    run_times=['21:00', '00:05', '09:00', '09:00'])
+        saved = main.save_inspection_schedule(settings)
+        self.assertEqual(saved['run_times'], ['00:05', '09:00', '21:00'])
+        self.assertEqual(saved['next_run_at'], at(6, 9))
+
+        for due, following in ((at(6, 9), at(6, 21)), (at(6, 21), at(7, 0, 5)), (at(7, 0, 6), at(7, 9))):
+            self.clock.time.return_value = due
+            main.run_due_inspection()
+            self.assertEqual(main.get_inspection_schedule()['next_run_at'], following)
+        self.assertEqual([row['status'] for row in scheduled_runs()], ['completed'] * 3)
+        self.model.assert_called_once()
+
+    async def test_frequency_rejects_invalid_intervals_and_daily_times(self):
+        for fields in ({'frequency': 'interval', 'interval_minutes': 4},
+                       {'frequency': 'interval', 'interval_minutes': 1441},
+                       {'frequency': 'times', 'run_times': []},
+                       {'frequency': 'times', 'run_times': ['24:00']}):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                ScheduleSettings(enabled=True, filename=self.log.name, **fields)
 
     async def test_legacy_raw_schedule_uses_auto_after_restart(self):
         self.log.write_text(log_line('repeat') * 300)
@@ -108,15 +165,152 @@ class InspectionScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.model.side_effect = model_agents.ModelError('模拟模型故障', False)
         main.inspect_file(*work)
         self.assertEqual(main.get_inspection_schedule()['last_run']['status'], 'failed')
-        with self.log.open('a') as source:
-            source.write(log_line('later'))
-        self.model.side_effect = None
+        append_log(self.log, 'added-before-retry')
+
+        def recover(config, system, user, timeout):
+            if 'added-before-retry' in user:
+                append_log(self.log, 'added-during-follow-up')
+            return '{"findings":[]}'
+
+        self.model.side_effect = recover
         self.clock.time.return_value = at(7, 9)
+        main.run_due_inspection()
+        main.run_due_inspection()
+        failed, retried, follow_up = scheduled_runs()
+        self.assertEqual([row['status'] for row in (failed, retried, follow_up)],
+                         ['failed', 'completed', 'completed'])
+        old_range = retried['result']['inspection']
+        new_range = follow_up['result']['inspection']
+        self.assertEqual((old_range['first_line'], old_range['last_line'], old_range['retry']), (1, 1, True))
+        self.assertEqual((new_range['first_line'], new_range['last_line'], new_range['retry']), (2, 2, False))
+        self.assertEqual(self.model.call_count, 3)
+
+        self.clock.time.return_value = at(8, 9)
+        main.run_due_inspection()
+        next_range = scheduled_runs()[-1]['result']['inspection']
+        self.assertEqual((next_range['first_line'], next_range['last_line']), (3, 3))
+
+    async def test_failed_retry_preserves_progress_and_does_not_block_other_files(self):
+        first = self.log.with_name('run-a.log')
+        first.write_text(log_line('confirmed'))
+        second = self.log.with_name('run-b.log')
+        main.save_inspection_schedule(self.settings.model_copy(update={'source_mode': 'pattern', 'pattern': 'run-*.log'}))
+
+        def fail_one_range(config, system, user, timeout):
+            if 'still-failing' in user:
+                raise model_agents.ModelError('模拟模型故障', False)
+            return '{"findings":[]}'
+
+        self.model.side_effect = fail_one_range
+        self.clock.time.return_value = at(6, 9)
+        main.run_due_inspection()
+        append_log(first, 'still-failing')
+        self.clock.time.return_value = at(7, 9)
+        main.run_due_inspection()
+        with main.connect() as db:
+            state = db.execute('SELECT state FROM inspection_checkpoints WHERE filename=?', (first.name,)).fetchone()[0]
+        checkpoint = json.loads(state)
+        self.assertEqual(checkpoint['checkpoint']['next_line'], 2)
+        self.assertEqual(checkpoint['pending']['end']['next_line'], 3)
+
+        append_log(first, 'waiting-for-retry')
+        second.write_text(log_line('other-file'))
+        self.clock.time.return_value = at(8, 9)
+        main.run_due_inspection()
+        confirmed, failed, failed_retry, other = scheduled_runs()
+        self.assertEqual([(row['filename'], row['status']) for row in (confirmed, failed, failed_retry, other)],
+                         [(first.name, 'completed'), (first.name, 'failed'), (first.name, 'failed'),
+                          (second.name, 'completed')])
+        retry_range = failed_retry['result']['inspection']
+        self.assertEqual((retry_range['first_line'], retry_range['last_line'], retry_range['retry']), (2, 2, True))
+        with main.connect() as db:
+            state, active = db.execute('SELECT state, active_job FROM inspection_checkpoints WHERE filename=?',
+                                       (first.name,)).fetchone()
+        state = json.loads(state)
+        self.assertEqual(state['checkpoint'], checkpoint['checkpoint'])
+        self.assertEqual(state['pending']['digest'], checkpoint['pending']['digest'])
+        self.assertEqual(state['pending']['end']['offset'], checkpoint['pending']['end']['offset'])
+        self.assertIsNone(active)
+
+    async def test_date_source_adds_today_and_ignores_invalid_or_future_files(self):
+        previous = self.log.with_name('2026-12-06.log')
+        previous.write_text(log_line('previous-day'))
+        today = self.log.with_name('2026-12-07.log')
+        today.write_text(log_line('new-day'))
+        self.log.with_name('2026-02-30.log').write_text(log_line('invalid-calendar-date'))
+        self.log.with_name('2026-12-05.log').symlink_to(self.log)
+        self.log.with_name('2026-12-04.log').mkdir()
+        main.save_inspection_schedule(self.settings.model_copy(update={'source_mode': 'date'}))
+
+        self.clock.time.return_value = at(6, 9)
+        main.run_due_inspection()
+        self.assertEqual([row['filename'] for row in scheduled_runs()], [previous.name])
+        append_log(previous, 'late-previous-day')
+        self.clock.time.return_value = at(7, 9)
+        main.run_due_inspection()
+        self.assertEqual([(row['filename'], row['result']['inspection']['first_line']) for row in scheduled_runs()],
+                         [(previous.name, 1), (previous.name, 2), (today.name, 1)])
+
+        self.clock.time.return_value = at(8, 9)
+        main.run_due_inspection()
+        self.assertEqual(len(scheduled_runs()), 3)
+        self.assertEqual(self.model.call_count, 3)
+        self.assertEqual(main.get_inspection_schedule()['next_run_at'], at(9, 9))
+
+    async def test_restart_discovers_multiple_matching_files_in_its_project(self):
+        pattern = self.settings.model_copy(update={'source_mode': 'pattern', 'pattern': 'report-*.log'})
+        first = self.log.with_name('report-06.log')
+        first.write_text(log_line('first-day'))
+        main.save_inspection_schedule(pattern)
+        self.clock.time.return_value = at(6, 9)
+        main.run_due_inspection()
+        append_log(first, 'added-during-downtime')
+        self.log.with_name('report-08.log').write_text(log_line('third-day'))
+        self.log.with_name('report-07.log').write_text(log_line('second-day'))
+        self.log.with_name('report-linked.log').symlink_to(self.log)
+        self.log.with_name('report-misnamed.log.bak').write_text(log_line('not-a-log'))
+        nested = self.log.with_name('nested')
+        nested.mkdir()
+        (nested / 'report-nested.log').write_text(log_line('nested-log'))
+        main.create_project(projects.Create(id='other', name='其他项目'))
+        with projects.scope('other'):
+            (main.log_dir() / 'report-other.log').write_text(log_line('other-project'))
+
+        self.clock.time.return_value = at(9, 13)
         async with main.lifespan(main.app):
-            run = await self.wait_for_run('completed')
-            recovered = main.get_analysis(run['job_id'])['result']['inspection']
-            self.assertTrue(recovered['retry'])
-            self.assertEqual(recovered['last_line'], 1)
+            async with asyncio.timeout(3):
+                while len(scheduled_runs()) < 4:
+                    await asyncio.sleep(0.01)
+        runs = scheduled_runs()
+        self.assertEqual([(row['filename'], row['status'], row['result']['inspection']['first_line']) for row in runs],
+                         [(first.name, 'completed', 1), (first.name, 'completed', 2),
+                          ('report-07.log', 'completed', 1), ('report-08.log', 'completed', 1)])
+        self.assertEqual(main.get_inspection_schedule()['next_run_at'], at(10, 9))
+        with projects.scope('other'):
+            self.assertEqual(scheduled_runs(), [])
+            self.assertIsNone(main.get_inspection_schedule()['last_run'])
+
+    async def test_pattern_without_match_reports_failed_run_and_discovers_later_file(self):
+        main.save_inspection_schedule(self.settings.model_copy(update={'source_mode': 'pattern', 'pattern': 'new-*.log'}))
+        self.clock.time.return_value = at(6, 9)
+        main.run_due_inspection()
+        failed, = scheduled_runs()
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('没有找到符合巡检规则的日志', failed['error'])
+        self.assertEqual(main.get_inspection_schedule()['next_run_at'], at(7, 9))
+        self.model.assert_not_called()
+
+        matching = self.log.with_name('new-log.log')
+        matching.write_text(log_line('found-next-day'))
+        self.clock.time.return_value = at(7, 9)
+        main.run_due_inspection()
+        _, completed = scheduled_runs()
+        self.assertEqual((completed['filename'], completed['status']), (matching.name, 'completed'))
+
+    async def test_pattern_must_use_a_log_basename(self):
+        for pattern in ('', '../*.log', 'nested/*.log', 'nested\\*.log', '*.log.bak'):
+            with self.subTest(pattern=pattern), self.assertRaises(ValidationError):
+                ScheduleSettings(enabled=True, source_mode='pattern', pattern=pattern)
 
     async def test_missing_file_reports_start_failure_with_next_run(self):
         main.save_inspection_schedule(self.settings)

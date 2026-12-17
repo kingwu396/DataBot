@@ -162,7 +162,8 @@ class SummaryJobTests(unittest.TestCase):
                 return '{"issues":[{"finding_id":"F1","possible_cause":"待确认","next_step":"检查同步输入"}]}'
             rows = [json.loads(line) for line in user.splitlines()[1:]]
             found = next((row for row in rows if row.get('sample_offset', 0) > 0), None)
-            findings = [{'summary': '堆栈显示同步失败', 'refs': [found['ref']], 'kind': '明确错误'}] if found else []
+            findings = [{'summary': '堆栈显示同步失败', 'refs': [found['ref']],
+                         'kind': '明确错误', 'severity': '一般'}] if found else []
             return json.dumps({'findings': findings})
 
         with patch.object(summary_agents, 'BATCH_BYTES', 600), patch.object(agents, 'call_model', side_effect=model):
@@ -398,13 +399,15 @@ class SummaryJobTests(unittest.TestCase):
         self.assertEqual(progress['segments'][1]['attempts'], 3)
         self.assertIn('IncompleteRead', progress['segments'][1]['error'])
         self.assertEqual([item['line'] for item in progress['findings']], [1, 3])
+        self.assertEqual(row['result']['error_audit']['lines'], [2])
         with ZipFile(main.download_evidence(self.job).path) as archive:
-            self.assertEqual(set(archive.namelist()), {'line-1.log', 'line-3.log', 'manifest.json'})
+            self.assertEqual(set(archive.namelist()), {'line-1.log', 'line-2.log', 'line-3.log', 'manifest.json'})
+            self.assertEqual(archive.read('line-2.log'), self.source.read_bytes().splitlines(keepends=True)[1])
 
     def test_ollama_length_reply_with_valid_json_splits_before_completing(self):
         self.source.write_text(
-            '2026-12-02 09:58:00 a.py[line:1] ERROR: 事件甲\n'
-            '2026-12-02 09:58:01 b.py[line:2] ERROR: 事件乙\n', encoding='utf-8')
+            '2026-12-02 09:58:00 a.py[line:1] INFO: 事件甲\n'
+            '2026-12-02 09:58:01 b.py[line:2] INFO: 事件乙\n', encoding='utf-8')
         inputs = []
 
         def open_model(request, timeout):

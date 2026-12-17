@@ -425,6 +425,33 @@
   color: var(--report-muted);
 }
 
+.continuity-list {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.continuity-list details {
+  margin: 0;
+}
+
+.continuity-records {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.continuity-source.hint {
+  margin-block: 4px;
+}
+
+.continuity-records .report-log {
+  margin-top: 6px;
+}
+
 .report > .panel,
 .report-workspace > .empty {
   margin: 14px 0 0;
@@ -440,6 +467,10 @@
 }
 
 @media (max-width: 760px) {
+  .continuity-records {
+    grid-template-columns: 1fr;
+  }
+
   .report-overview {
     padding: 16px;
   }

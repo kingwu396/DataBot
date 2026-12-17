@@ -19,7 +19,10 @@ const target = computed(() => profiles.value.find(p => p.id === draft.value?.pro
 const open = computed(() => state.value?.cases.filter(item => item.recovered_at === null) ?? [])
 const recovered = computed(() => state.value?.cases.filter(item => item.recovered_at !== null) ?? [])
 const cases = computed(() => tab.value === 'open' ? open.value : recovered.value)
-const kinds = {severe:'严重告警', general:'一般告警', upgrade:'告警升级', digest:'提示摘要', recovery:'恢复通知'}
+const kinds = {
+  severe: '严重告警', severe_repeat: '严重告警续报', general: '一般告警',
+  upgrade: '告警升级', digest: '提示摘要', recovery: '恢复通知', inspection_failure: '巡检故障',
+}
 const statuses = {pending:'待发送', sending:'发送中', sent:'已发送', failed:'发送失败', unknown:'送达未确认', cancelled:'已取消'}
 const timestamp = new Intl.DateTimeFormat('zh-CN', {
   timeZone:'Asia/Shanghai', month:'numeric', day:'numeric',
@@ -27,12 +30,16 @@ const timestamp = new Intl.DateTimeFormat('zh-CN', {
 })
 const formatTime = seconds => timestamp.format(seconds * 1000)
 
+function caseFinding(item) {
+  return [item.finding_id, item.evidence_id].find(id => /^F[0-9]+$/.test(id)) || ''
+}
+
 function apply(value, reset = false) {
   state.value = value
   emit('update', value)
   if (!draft.value || reset) {
-    const { enabled, profile_id, window_minutes, digest_time, redact } = value
-    draft.value = { enabled, profile_id, window_minutes, digest_time, redact }
+    const { enabled, profile_id, window_minutes, severe_repeat_minutes = 60, digest_time, redact } = value
+    draft.value = { enabled, profile_id, window_minutes, severe_repeat_minutes, digest_time, redact }
   }
 }
 
@@ -129,6 +136,11 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
               <input id="alert-window" v-model.number="draft.window_minutes" type="number" required min="1" max="1440">
             </div>
             <div>
+              <label for="alert-severe-repeat">严重续报间隔（分钟）</label>
+              <input id="alert-severe-repeat" v-model.number="draft.severe_repeat_minutes"
+                type="number" required min="1" max="1440" step="1" aria-describedby="alert-severe-repeat-hint">
+            </div>
+            <div class="alert-digest-time">
               <label for="alert-digest">每日摘要（北京时间）</label>
               <input id="alert-digest" v-model="draft.digest_time" type="time" required>
             </div>
@@ -139,7 +151,9 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
           <button class="primary" type="submit" :disabled="draft.enabled && !target">保存告警设置</button>
         </fieldset>
         <p v-if="state.next_digest_at" class="hint">下次提示摘要：{{ formatTime(state.next_digest_at) }}，有新提示时发送。</p>
-        <p class="hint">定时巡检和手动增量巡检完整完成后，严重或升级马上通知，一般合并后通知，普通提示进入每日摘要。</p>
+        <p id="alert-severe-repeat-hint" class="hint">首次严重故障和升级立即通知。未确认恢复且同一故障继续出现时，按设置的间隔续报。</p>
+        <p class="hint">定时巡检和手动增量巡检完整完成后，一般告警合并发送，普通提示进入每日摘要。</p>
+        <p class="hint">巡检故障单独提醒。定时巡检的故障原因可在<a href="#schedule">定时巡检</a>查看，手动增量巡检的故障原因可在<a href="#history">分析历史</a>查看。</p>
       </form>
       <div class="alert-records">
         <div class="alert-tabs" aria-label="按恢复状态查看">
@@ -153,13 +167,31 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
               <span>{{ item.project }} · {{ item.target_group }}</span>
             </div>
             <strong>{{ item.summary }}</strong>
+            <dl v-if="item.owner || item.stage || item.impact" class="alert-context">
+              <template v-if="item.owner">
+                <dt>责任人</dt>
+                <dd>{{ item.owner }}</dd>
+              </template>
+              <template v-if="item.stage">
+                <dt>故障环节</dt>
+                <dd>{{ item.stage }}</dd>
+              </template>
+              <template v-if="item.impact">
+                <dt>影响范围</dt>
+                <dd>{{ item.impact }}</dd>
+              </template>
+            </dl>
             <p>{{ item.next_step }}</p>
             <p class="hint">累计引用 {{ item.occurrences }} 条 · 首次 {{ formatTime(item.first_at) }} · 最近 {{ formatTime(item.latest_at) }}</p>
             <p v-if="item.recovered_at !== null" class="hint">人工确认恢复于 {{ formatTime(item.recovered_at) }}</p>
-            <p v-else-if="item.due_at !== null" class="hint">合并至 {{ formatTime(item.due_at) }} · 本轮新增引用 {{ item.pending_count }} 条</p>
+            <p v-else-if="item.due_at != null" class="hint">
+              {{ item.severity === '严重' ? '下次续报' : '合并至' }} {{ formatTime(item.due_at) }} · 本轮新增引用 {{ item.pending_count }} 条
+            </p>
             <div class="alert-actions">
-              <button type="button" class="evidence-link" :disabled="!canOpenAnalysis"
-                @click="emit('open-analysis', item.analysis_id)">查看分析 {{ item.analysis_id.slice(0, 12) }}/{{ item.evidence_id }}</button>
+              <button v-if="item.analysis_id" type="button" class="evidence-link" :disabled="!canOpenAnalysis"
+                @click="emit('open-analysis', item.analysis_id, caseFinding(item))">
+                {{ caseFinding(item) ? '查看异常 ' + caseFinding(item) : '查看分析' }}
+              </button>
               <button v-if="item.recovered_at === null" type="button" class="secondary" :disabled="busy" @click="recover(item)">确认已恢复</button>
             </div>
           </li>
@@ -192,6 +224,7 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
 .alert-layout { display: grid; grid-template-columns: minmax(200px, .8fr) minmax(0, 1.2fr); gap: 24px; }
 fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
 .alert-timing { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+.alert-digest-time { grid-column: 1 / -1; }
 .alert-records { min-width: 0; background: var(--surface-soft); border-radius: 11px; padding: 14px; }
 .alert-tabs, .alert-actions, .delivery-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .alert-tabs { gap: 6px; }
@@ -201,6 +234,9 @@ fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
 .alert-list li { padding: 12px 14px; background: var(--surface-soft); border-radius: 9px; overflow-wrap: anywhere; }
 .alert-records .alert-list li { background: var(--surface); }
 .alert-list p { margin-block: 6px; font-size: 13px; }
+.alert-context { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 10px; margin: 6px 0; font-size: 13px; }
+.alert-context dt { color: var(--muted); }
+.alert-context dd { margin: 0; }
 .alert-caption { display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 12px; margin-bottom: 5px; }
 .alert-level { font-weight: 650; color: var(--blue); }
 .alert-level[data-level="严重"] { color: var(--red); }

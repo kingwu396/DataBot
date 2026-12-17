@@ -222,7 +222,8 @@ def evaluate(case, mode, model, job, checkpoint, queued, alerts, files, preview,
     by_line = {line: item for item in groups for line in item['lines']}
     analyzed = {item['finding_id'] for item in agents.get('analysis_report', {}).get('issues', [])}
     brief = [item['id'] for item in agents.get('brief', [])]
-    sent = {item['case_id'] for item in alerts['deliveries'] if item['status'] == 'sent'}
+    sent = {item['case_id'] for item in alerts['deliveries']
+            if item['status'] == 'sent' and item['case_id'] is not None}
     cases = {item['evidence_id']: item for item in alerts['cases']}
     returned = {item['line']: item for batch in model.responses for item in batch}
     problems = []

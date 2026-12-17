@@ -72,14 +72,39 @@ const currentTab = computed(() =>
     ? tab.value
     : sections.value[0][0],
 )
+function evidenceStatus(finding) {
+  if (!finding.evidence_verified) return '证据待定位'
+  return finding.severity_review ? '引文可定位' : '引文可定位，判断仍需核查'
+}
+function severityFacts(finding, analysisQuote) {
+  const pending = finding?.severity_review === '待复核'
+  const note = finding?.severity_note || (pending ? '请核对原文，确认故障的影响范围。' : '')
+  const quote = finding?.impact_quote
+  const facts = []
+  if (note) facts.push([pending ? '分级说明' : '分级依据', note])
+  if (quote && !note.includes(quote) && !analysisQuote?.includes(quote)) {
+    facts.push(['分级原文', quote])
+  }
+  if (analysisQuote && !facts.some(([, text]) => text.includes(analysisQuote))) {
+    facts.push(['影响依据', analysisQuote])
+  }
+  return facts
+}
 const analysisRows = computed(() =>
-  (agents.value?.brief ?? []).map((item) => ({
-    key: item.id,
-    ref: item.id,
-    title: item.summary,
-    level: item.severity,
-    data: item,
-  })),
+  (agents.value?.brief ?? []).map((item) => {
+    const finding = findingsById.value.get(item.id)
+    const analysis = issuesById.value.get(item.id)
+    const facts = severityFacts(finding, analysis?.impact_quote)
+    if (analysis?.possible_cause) facts.push(['可能原因', analysis.possible_cause])
+    if (item.check_result) facts.push(['如何判断', item.check_result])
+    return {
+      key: item.id,
+      ref: item.id,
+      title: item.summary,
+      level: item.severity,
+      data: { ...item, severity_review: finding?.severity_review, facts },
+    }
+  }),
 )
 const findingRows = computed(() =>
   findings.value.map((item, index) => ({
@@ -206,6 +231,13 @@ const originalAnalysisHtml = computed(() =>
         </div>
       </dl>
     </div>
+    <p v-if="!active && result?.error_audit?.total" :class="result.error_audit.missing ? 'notice warn' : 'hint'">
+      明确错误已核对 {{ result.error_audit.covered }} / {{ result.error_audit.total }} 条
+      <template v-if="result.error_audit.missing">
+        · 仍有 {{ result.error_audit.missing }} 条未确认，涉及原文第 {{ result.error_audit.lines.slice(0, 12).join('、') }}{{ result.error_audit.missing > 12 ? ' 等' : '' }} 行。
+        {{ evidenceReady ? '可下载证据 ZIP 查看原文。' : '证据尚未备份，请保留源文件。' }}
+      </template>
+    </p>
     <p v-if="job?.archived" class="hint">这条结果已从最近分析移出，可通过原链接查看和下载证据。</p>
     <div v-if="job?.result?.inspection" class="hint">
       <p v-if="job.result.inspection.reset_reason">
@@ -276,9 +308,15 @@ const originalAnalysisHtml = computed(() =>
             ><span v-if="finding.id">{{ finding.id }} · </span>{{ finding.summary }}</strong
           >
           <p class="hint">
-            {{ finding.severity }} · {{ finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位'
-            }}<span v-if="finding.line != null"> · 第 {{ finding.line }} 行</span>
+            {{ finding.severity }}<span v-if="finding.severity_review"> · 等级{{ finding.severity_review }}</span>
+            · {{ evidenceStatus(finding) }}<span v-if="finding.line != null"> · 第 {{ finding.line }} 行</span>
           </p>
+          <dl class="record-facts">
+            <div v-for="[label, value] in severityFacts(finding)" :key="label">
+              <dt>{{ label }}</dt>
+              <dd>{{ value }}</dd>
+            </div>
+          </dl>
           <p v-if="finding.lines?.length > 1" class="hint">关联日志行：{{ finding.lines.join('、') }}</p>
           <pre>{{ finding.evidence }}</pre>
           <small v-if="finding.evidence_truncated">引文展示已截短，所引用的完整行号见上方。</small>
@@ -321,6 +359,7 @@ const originalAnalysisHtml = computed(() =>
               <div class="record-tags">
                 <span class="record-id">{{ issue.id }}</span>
                 <span v-if="issue.severity" class="badge" :data-level="issue.severity">{{ issue.severity }}</span>
+                <span v-if="issue.severity_review" class="record-tag">等级{{ issue.severity_review }}</span>
                 <span v-if="issue.stage" class="record-tag">{{ issue.stage }}</span>
                 <span v-if="issue.review_status" class="record-tag">{{ issue.review_status }}</span>
               </div>
@@ -332,25 +371,10 @@ const originalAnalysisHtml = computed(() =>
                   <p>{{ issue.next_step }}</p>
                 </div>
               </div>
-              <dl
-                v-if="
-                  issuesById.get(issue.id)?.possible_cause ||
-                  issue.check_result ||
-                  issuesById.get(issue.id)?.impact_quote
-                "
-                class="record-facts"
-              >
-                <div v-if="issuesById.get(issue.id)?.possible_cause">
-                  <dt>可能原因</dt>
-                  <dd>{{ issuesById.get(issue.id).possible_cause }}</dd>
-                </div>
-                <div v-if="issue.check_result">
-                  <dt>如何判断</dt>
-                  <dd>{{ issue.check_result }}</dd>
-                </div>
-                <div v-if="issuesById.get(issue.id)?.impact_quote">
-                  <dt>影响依据</dt>
-                  <dd>{{ issuesById.get(issue.id).impact_quote }}</dd>
+              <dl v-if="issue.facts.length" class="record-facts">
+                <div v-for="[label, value] in issue.facts" :key="label">
+                  <dt>{{ label }}</dt>
+                  <dd>{{ value }}</dd>
                 </div>
               </dl>
               <div class="record-actions" v-if="findingsById.has(issue.id) || evidenceReady">
@@ -408,13 +432,18 @@ const originalAnalysisHtml = computed(() =>
                 <span v-if="finding.severity" class="badge" :data-level="finding.severity">{{
                   finding.severity
                 }}</span>
+                <span v-if="finding.severity_review" class="record-tag">等级{{ finding.severity_review }}</span>
                 <span v-if="finding.kind" class="record-tag">{{ finding.kind }}</span>
                 <span v-if="linkedFinding && finding.id === linkedFinding" class="record-tag">告警关联</span>
               </div>
               <h2 class="record-title">{{ finding.summary }}</h2>
-              <p class="record-note">
-                {{ finding.evidence_verified ? '引文可定位，判断仍需核查' : '证据待定位' }}
-              </p>
+              <p class="record-note">{{ evidenceStatus(finding) }}</p>
+              <dl class="record-facts">
+                <div v-for="[label, value] in severityFacts(finding)" :key="label">
+                  <dt>{{ label }}</dt>
+                  <dd>{{ value }}</dd>
+                </div>
+              </dl>
               <ReportLogSnippet
                 :text="finding.evidence"
                 :line="finding.line"
@@ -446,10 +475,6 @@ const originalAnalysisHtml = computed(() =>
                         : (agents.recognition.mode === 'summary' ? '摘要批次 ' : '片段 ') + finding.chunk
                     }}
                   </dd>
-                </div>
-                <div v-if="finding.severity_note">
-                  <dt>分级依据</dt>
-                  <dd>{{ finding.severity_note }}</dd>
                 </div>
               </dl>
               <div v-if="evidenceReady && finding.id && finding.evidence_verified" class="record-actions">
@@ -522,6 +547,24 @@ const originalAnalysisHtml = computed(() =>
           </p>
           <RecognitionCoverage :recognition="agents.recognition" :format-size="size" />
           <SegmentCoverage :recognition="agents.recognition" />
+          <details v-if="result.task_continuity?.links?.length" class="result-details">
+            <summary>查看跨轮任务关联（{{ result.task_continuity.links.length }}）</summary>
+            <p v-if="result.task_continuity.omitted" class="hint">另有 {{ result.task_continuity.omitted }} 组关联未展示。</p>
+            <ul class="continuity-list">
+              <li v-for="(link, index) in result.task_continuity.links" :key="index">
+                <details>
+                  <summary>{{ link.operation }} · {{ link.relation }}</summary>
+                  <div class="continuity-records">
+                    <div v-for="([label, record]) in [['较早巡检', link.previous], ['本轮巡检', link.current]]" :key="label">
+                      <strong>{{ label }}</strong>
+                      <p class="hint continuity-source">{{ record.filename }}<span v-if="record.time"> · {{ record.time }}</span></p>
+                      <ReportLogSnippet :text="record.text" :line="record.original_line" />
+                    </div>
+                  </div>
+                </details>
+              </li>
+            </ul>
+          </details>
         </div>
 
         <div v-else-if="currentTab === 'report'" class="panel report-document">

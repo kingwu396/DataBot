@@ -203,9 +203,11 @@ def review_findings(config, segments, db, source, transform, deadline, *, candid
     limit = min(deadline, started + REVIEW_SECONDS)
     payload = []
     lookup = {}
-    budget = MAX_REVIEW_BYTES
+    system, prefix = agents.project_rule_prompt(config, REVIEW_SYSTEM, REVIEW_PREFIX)
+    header_bytes = len((system + prefix).encode())
+    budget = MAX_REVIEW_BYTES - (header_bytes - len((REVIEW_SYSTEM + REVIEW_PREFIX).encode()))
     if config['provider'] == 'ollama':
-        budget = min(budget, agents.OLLAMA_REQUEST_BYTES - len((REVIEW_SYSTEM + REVIEW_PREFIX).encode()))
+        budget = min(budget, agents.OLLAMA_REQUEST_BYTES - header_bytes)
     for candidate in candidates[:MAX_REVIEW_FINDINGS]:
         _, finding, _, explicit = candidate
         if time.monotonic() >= limit:
@@ -240,7 +242,7 @@ def review_findings(config, segments, db, source, transform, deadline, *, candid
         status['elapsed'] = round(time.monotonic() - started, 2)
         return status
     try:
-        raw = agents.call_before(config, REVIEW_SYSTEM, REVIEW_PREFIX + json.dumps(payload, ensure_ascii=False), limit)
+        raw = agents.call_before(config, system, prefix + json.dumps(payload, ensure_ascii=False), limit)
         reviews = agents.read_json_response(raw).get('reviews')
         if not isinstance(reviews, list):
             raise RuntimeError('原文复核响应缺少 reviews')

@@ -70,7 +70,7 @@ class FindingCoverageTests(unittest.TestCase):
             return fixture.fake_model(config, system, user, timeout)
 
         with patch.object(agents, 'call_model', model):
-            row = self.inspect(fixture.log('磁盘空间低', 'WARNING') + fixture.log('待核对事件') +
+            row = self.inspect(fixture.log('磁盘空间低', 'WARNING') + fixture.log('待核对事件', 'WARNING') +
                                fixture.log('一般错误') + fixture.log('关键任务整体失败', 'CRITICAL'))
         self.assertEqual(row['status'], 'completed', row['error'])
         self.assertEqual(calls, [['F4', 'F3', 'F2', 'F1'], ['F4', 'F3'], ['F2', 'F1']])

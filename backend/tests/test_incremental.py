@@ -17,8 +17,8 @@ import model_agents as agents
 import summary_agents
 
 
-def line(marker):
-    return f'2026-12-02 09:58:00 sync.py[line:10] ERROR: {marker}\n'.encode()
+def line(marker, level='ERROR'):
+    return f'2026-12-02 09:58:00 sync.py[line:10] {level}: {marker}\n'.encode()
 
 
 class IncrementalTests(unittest.TestCase):
@@ -50,7 +50,7 @@ class IncrementalTests(unittest.TestCase):
                                           'next_step': '检查日志'} for item in items]})
         refs = re.findall(r'\[(B\d+)\] ([^\n]*)', user)
         self.recognized.extend(text for _, text in refs)
-        return json.dumps({'findings': [{'summary': text, 'refs': [ref], 'kind': '明确错误'}
+        return json.dumps({'findings': [{'summary': text, 'refs': [ref], 'kind': '明确错误', 'severity': '一般'}
                                         for ref, text in refs]})
 
     def run_inspection(self):
@@ -88,7 +88,7 @@ class IncrementalTests(unittest.TestCase):
 
     def test_auto_selects_once_per_window_and_does_not_resend_the_whole_log(self):
         self.config.pop('mode')
-        self.path.write_bytes(line('repeated') * 500)
+        self.path.write_bytes(line('repeated', 'INFO') * 500)
         with patch.object(agents, 'call_model', return_value='{"findings":[]}') as model:
             first = self.run_inspection()
             self.assertEqual(first['status'], 'completed', first['error'])
@@ -97,7 +97,7 @@ class IncrementalTests(unittest.TestCase):
             self.assertLess(result['local_summary']['summary_input_bytes'], result['local_summary']['raw_input_bytes'])
             model.assert_called_once()
             self.assertEqual(model.call_args.args[1], summary_agents.IDENTIFY_SUMMARY)
-            self.append(line('only-new'))
+            self.append(line('only-new', 'INFO'))
             second = self.run_inspection()
             self.assertEqual(second['status'], 'completed', second['error'])
             self.assertEqual(second['result']['agents']['recognition']['mode'], 'raw')
@@ -313,7 +313,8 @@ class IncrementalTests(unittest.TestCase):
                 samples = [json.loads(text) for text in user.splitlines()[1:]]
                 self.assertEqual(len(samples), 1)
                 self.assertIn('second', samples[0]['sample'])
-                return json.dumps({'findings': [{'summary': '补充报错', 'refs': [samples[0]['ref']], 'kind': '明确错误'}]})
+                return json.dumps({'findings': [{'summary': '补充报错', 'refs': [samples[0]['ref']],
+                                                 'kind': '明确错误', 'severity': '一般'}]})
             return self.model(config, system, user, timeout)
 
         with patch.object(agents, 'call_model', side_effect=summarized):

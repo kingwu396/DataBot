@@ -1,4 +1,5 @@
 """Local project catalogue. Each workspace owns a separate copy of the existing database schema."""
+import json
 import sqlite3
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -74,12 +75,18 @@ def paths(project_id):
 
 
 def summary(db):
-    schedule = db.execute('SELECT enabled, run_time, filename FROM inspection_schedule').fetchone()
+    schedule = db.execute('SELECT * FROM inspection_schedule').fetchone()
+    timing = schedule['run_time']
+    if schedule['frequency'] == 'interval':
+        timing = f"每 {schedule['interval_minutes']} 分钟"
+    elif schedule['frequency'] == 'times':
+        timing = '、'.join(json.loads(schedule['run_times']))
+    filename = {'fixed': schedule['filename'], 'date': '按日期查找', 'pattern': schedule['pattern']}[schedule['source_mode']]
     last = db.execute('''SELECT id, filename, created_at, status FROM analyses
                          WHERE archived=0 ORDER BY created_at DESC LIMIT 1''').fetchone()
     return {
-        'schedule': schedule['run_time'] if schedule['enabled'] else None,
-        'filename': schedule['filename'],
+        'schedule': timing if schedule['enabled'] else None,
+        'filename': filename,
         'last': dict(last) if last else None,
         'pending': db.execute('SELECT count(*) FROM alert_cases WHERE recovered_at IS NULL').fetchone()[0],
         'backup': bool(db.execute('SELECT enabled FROM daily_backup_plan').fetchone()[0]),

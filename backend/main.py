@@ -28,16 +28,19 @@ import daily_backup
 import feishu
 import feishu_profiles
 import projects
-from evidence import ERROR_LEVELS, LEVEL
+from evidence import ERROR_LEVELS, LEVEL, START as LOG_START
 from evidence_backup import backup_evidence
-from incremental import Snapshot, check_time, original_coordinates, snapshot, verify
+from incremental import (Checkpoint, Snapshot, changed, check_time, complete_end, open_source,
+                         original_coordinates, snapshot, verify)
 from inspection_schedule import (AnalysisMode, ScheduleSettings, configure_schedule, init_schedule,
-                                 next_daily_run, read_schedule, schedule_view)
-from log_preview import source_identity
+                                 discover_log_names, next_scheduled_run, read_schedule, schedule_view)
+from log_preview import FAILURE, source_identity
 from log_quality import BusinessObservations
 from model_agents import TOTAL_SECONDS, call_model, list_models, redact_sample, run_agents, validate_base_url
 from model_credentials import key_for_url, migrate_key, store_key
 from summary_agents import run_summary
+from task_continuity import TaskContinuity
+from project_rules import BusinessRules, read_rules, write_rules
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = ROOT / "predict"
@@ -46,7 +49,6 @@ DATA_DIR.mkdir(exist_ok=True)
 DB_PATH = DATA_DIR / "databot.sqlite3"
 SECRET_PATH = DATA_DIR / "model_api_key"
 MAX_UPLOAD = 300 * 1024 * 1024
-LOG_START = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}")
 TRACEBACK = re.compile(r"Traceback \(most recent call last\):")
 EXCEPTION = re.compile(r"\b([A-Za-z_][\w.]*(?:Error|Exception))\b")
 LOGGER = logging.getLogger(__name__)
@@ -94,6 +96,21 @@ def initialize_workspace():
         db.execute("""CREATE TABLE IF NOT EXISTS inspection_checkpoints (
             filename TEXT PRIMARY KEY, state TEXT NOT NULL, active_job TEXT)""")
         init_schedule(db)
+        schedule = read_schedule(db)
+        if schedule['enabled']:
+            interrupted = [row['filename'] for row in db.execute(
+                "SELECT filename FROM analyses WHERE trigger='scheduled' AND status IN ("
+                + ','.join('?' for _ in ACTIVE_ANALYSIS) + ') ORDER BY created_at', ACTIVE_ANALYSIS)]
+            if interrupted:
+                try:
+                    eligible = set(discover_log_names(schedule, log_dir(), time.time()))
+                except (HTTPException, OSError):
+                    eligible = set()
+                queued = json.loads(schedule['pending_files'])
+                resume = list(dict.fromkeys(
+                    [name for name in interrupted if name in eligible] + queued))
+                db.execute('UPDATE inspection_schedule SET pending_files=? WHERE id=1',
+                           (json.dumps(resume, ensure_ascii=False),))
         daily_backup.initialize(db)
         feishu.initialize(db)
         alerts.initialize(db)
@@ -294,7 +311,8 @@ def track_analysis(worker):
     return run
 
 
-def scan_log(path, deadline=None, observations=None):
+def scan_log(path, deadline=None, observations=None, error_lines=None, continuity=None, *,
+             ignorable_warnings=(), ignored_warning_lines=None):
     """Stream records; only counts and short, locally displayed examples are retained."""
     counts = {"records": 0, "error": 0, "warning": 0, "traceback": 0}
     examples = []
@@ -313,8 +331,14 @@ def scan_log(path, deadline=None, observations=None):
         trace = bool(TRACEBACK.search(text))
         if level in ERROR_LEVELS:
             counts["error"] += 1
+            if error_lines is not None:
+                error_lines.append(record_line)
         elif level in ("WARNING", "WARN"):
             counts["warning"] += 1
+            if ignorable_warnings and not trace and not truncated and len(record) == 1:
+                message = ' '.join(head[match.end():].lstrip(' ]:：').split())
+                if message in ignorable_warnings and not FAILURE.search(message):
+                    ignored_warning_lines.add(record_line)
         if trace:
             counts["traceback"] += 1
         if (level in ERROR_LEVELS or level in ("WARNING", "WARN") or trace) and len(examples) < 10:
@@ -334,6 +358,8 @@ def scan_log(path, deadline=None, observations=None):
                     raise RuntimeError('达到任务时间限制，规则扫描未完成')
             if observations is not None:
                 observations.read(line_no, line)
+            if continuity is not None:
+                continuity.read(line_no, line)
             if LOG_START.match(line) and record:
                 flush()
                 record_line = line_no
@@ -355,6 +381,7 @@ class Inspection:
     source: Path
     snapshot: Snapshot
     started: float
+    task_state: dict | None = None
 
 
 @track_analysis
@@ -363,6 +390,20 @@ def process(job_id, path, delete_after, config, inspection=None):
     deadline = start + TOTAL_SECONDS
     window = inspection.snapshot.window if inspection else None
     result = {}
+    error_lines = []
+    continuity = (TaskContinuity(inspection.source.name, window.first_line, inspection.task_state or {}, redact_sample)
+                  if window else None)
+    source_range = {**window.details(inspection.snapshot.retry), 'filename': inspection.source.name} if window else None
+
+    def audit(recognition):
+        covered = {line for item in recognition.get('findings', [])
+                   if item.get('kind') == '明确错误' and item.get('evidence_verified')
+                   and item.get('severity') in ('严重', '一般') and item.get('error_record_count')
+                   for line in set(item.get('error_lines', [])).intersection(item['lines'])}
+        missing = [line for line in error_lines if line not in covered]
+        result['error_audit'] = {'total': len(error_lines), 'covered': len(error_lines) - len(missing),
+                                 'missing': len(missing), 'lines': missing}
+        return missing
 
     def result_json():
         if not window:
@@ -376,6 +417,7 @@ def process(job_id, path, delete_after, config, inspection=None):
         if inspection:
             finish_inspection(job_id, inspection.source.name, status, elapsed, result_json(), error,
                               checkpoint=asdict(window.end) if status == 'completed' else None,
+                              task_state=continuity.state_by_task,
                               notify=(status == 'completed' and result['evidence_backup']['status'] == 'completed'
                                       and bool(result['agents']['recognition']['findings'])))
         else:
@@ -388,7 +430,16 @@ def process(job_id, path, delete_after, config, inspection=None):
         update(job_id, status="running")
         identity = source_identity(path)
         observations = BusinessObservations()
-        result = scan_log(path, deadline, observations)
+        warning_rules = frozenset((config.get('business_rules') or {}).get('ignorable_warnings', ()))
+        ignored_warning_lines = set()
+        result = scan_log(path, deadline, observations, error_lines, continuity,
+                          ignorable_warnings=warning_rules, ignored_warning_lines=ignored_warning_lines)
+        if ignored_warning_lines:
+            config = {**config, 'ignored_warning_lines': ignored_warning_lines}
+            result['project_rule_ignored_warnings'] = len(ignored_warning_lines)
+        if continuity and (continuity.links or continuity.omitted_links):
+            result['task_continuity'] = {'links': continuity.links, 'omitted': continuity.omitted_links}
+            config = {**config, 'prior_task_records': continuity.links}
         check_cancelled()
         config = {**config, 'alert_hints': (data_dir() / 'feishu_webhook.json').is_file(),
                   'business_findings': observations.findings(redact_sample if config['redact'] else str),
@@ -422,14 +473,19 @@ def process(job_id, path, delete_after, config, inspection=None):
         result['agents'] = agents
         if not agents['recognition']['analysis_progress']['complete']:
             raise RuntimeError('问题分析存在未确认的问题，未确认本次结果')
+        missing = audit(agents['recognition'])
+        if missing:
+            agents['recognition'].update(complete=False, note=f'还有 {len(missing)} 条错误未核对，原文行号见错误核对结果。')
         report('backing_up', agents['recognition'])
         if source_identity(path) != identity:
             raise RuntimeError('分析期间源文件发生变化，无法确认分析和证据')
         findings = [item for segment in agents['recognition']['segments'] for item in segment['findings']]
         findings.extend(item for segment in agents['recognition']['segments']
-                        for item in segment.get('excluded_findings', []) if item.get('review_records'))
+                        for item in segment.get('excluded_findings', [])
+                        if item.get('review_records') or item.get('warning_rule_matched'))
         findings.extend(item for item in agents['recognition']['findings'] if item.get('business_observation'))
-        source_range = {**window.details(inspection.snapshot.retry), 'filename': inspection.source.name} if window else None
+        if missing:
+            findings.append({'lines': missing})
         backup = backup_evidence(path, data_dir() / 'evidence' / f'{job_id}.zip', findings, deadline, identity,
                                  source_range=source_range)
         if any(item['lines'] for item in findings) and not (
@@ -460,6 +516,19 @@ def process(job_id, path, delete_after, config, inspection=None):
         result['failure_stage'] = result.get('agent_stage', 'running')
         if result['failure_stage'] == 'backing_up' and 'evidence_backup' not in result:
             result['evidence_backup'] = {'status': 'failed', 'error': message}
+        if error_lines and 'counts' in result and 'evidence_backup' not in result:
+            # A failed model must not discard the only copy of an uploaded error.
+            audit(result.get('recognition_progress') or {})
+            try:
+                result['evidence_backup'] = backup_evidence(
+                    path, data_dir() / 'evidence' / f'{job_id}.zip', [{'lines': error_lines}],
+                    deadline, identity, source_range=source_range)
+            except AnalysisCancelled:
+                finish('cancelled')
+                return
+            except (RuntimeError, OSError):
+                result['evidence_backup'] = {'status': 'failed', 'error': '未能保存错误原文'}
+                message += '。未能保存错误原文'
         result['agent_stage'] = 'failed'
         finish('failed', message)
     finally:
@@ -489,7 +558,8 @@ def new_job(filename, incremental=False):
     return job_id
 
 
-def finish_inspection(job_id, filename, status, elapsed, result, error=None, *, checkpoint=None, notify=False):
+def finish_inspection(job_id, filename, status, elapsed, result, error=None, *, checkpoint=None,
+                      notify=False, task_state=None):
     # Completion and checkpoint advancement are committed in the same transaction.
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -499,10 +569,13 @@ def finish_inspection(job_id, filename, status, elapsed, result, error=None, *, 
         status = complete_analysis(db, job_id, status, elapsed, result, error)
         if checkpoint is not None and status == 'completed':
             db.execute('UPDATE inspection_checkpoints SET state=? WHERE filename=?',
-                       (json.dumps({'checkpoint': checkpoint}), filename))
+                       (json.dumps({'checkpoint': checkpoint, 'task_state': task_state or {}}, ensure_ascii=False), filename))
         db.execute('UPDATE inspection_checkpoints SET active_job=NULL WHERE filename=?', (filename,))
+        now = time.time()
         if status == 'completed' and notify:
-            alerts.enqueue_inspection(db, job_id, time.time())
+            alerts.enqueue_inspection(db, job_id, now)
+        stage = (json.loads(result).get('failure_stage') if result and status == 'failed' else None)
+        alerts.inspection_outcome(db, job_id, filename, status, now, stage=stage, error=error)
 
 
 @track_analysis
@@ -523,6 +596,10 @@ def inspect_file(job_id, path, config):
             selected = snapshot(path, local_path, state, deadline)
             window = selected.window
             result['inspection'] = window.details(selected.retry)
+            saved = state.get('checkpoint')
+            task_state = (state.get('task_state') or {}) if (
+                saved and not window.reset and saved['offset'] == window.begin
+                and saved['next_line'] == window.first_line) else {}
             if window.begin == window.end.offset:
                 verify(path, window, deadline)
                 check_time(deadline)
@@ -530,7 +607,8 @@ def inspect_file(job_id, path, config):
                 result['counts'] = {'records': 0, 'error': 0, 'warning': 0, 'traceback': 0}
                 result['examples'] = []
                 finish_inspection(job_id, path.name, 'completed', round(time.monotonic() - started, 2),
-                                  json.dumps(result, ensure_ascii=False), checkpoint=asdict(window.end))
+                                  json.dumps(result, ensure_ascii=False), checkpoint=asdict(window.end),
+                                  task_state=task_state)
                 return
             state['pending'] = asdict(window)
             with connect() as db:
@@ -539,14 +617,14 @@ def inspect_file(job_id, path, config):
                 if not saved.rowcount:
                     raise RuntimeError('巡检任务已中断')
                 db.execute('UPDATE analyses SET result=? WHERE id=?', (json.dumps(result, ensure_ascii=False), job_id))
-            process(job_id, local_path, False, config, Inspection(path, selected, started))
+            process(job_id, local_path, False, config, Inspection(path, selected, started, task_state))
     except AnalysisCancelled:
         finish_inspection(job_id, path.name, 'cancelled', round(time.monotonic() - started, 2),
                           json.dumps(result, ensure_ascii=False))
     except Exception as exc:
         message = str(exc) if isinstance(exc, RuntimeError) else f'增量巡检失败：{type(exc).__name__}'
         finish_inspection(job_id, path.name, 'failed', round(time.monotonic() - started, 2),
-                          json.dumps(result, ensure_ascii=False), message)
+                          json.dumps({**result, 'failure_stage': 'source'}, ensure_ascii=False), message)
 
 
 class AnalyzeRequest(BaseModel):
@@ -614,6 +692,8 @@ def task_settings():
     saved = load_settings()
     provider = saved['provider']
     config = {'provider': provider, 'redact': saved['redact'], 'rewrite': saved.get('rewrite', False), **saved['profiles'][provider]}
+    with connect() as db:
+        config['business_rules'] = read_rules(db).model_dump()
     if not config.get('model'):
         raise HTTPException(400, '请先保存模型配置')
     if provider == 'openai':
@@ -627,6 +707,19 @@ def task_settings():
 def public_settings(config):
     url = config['profiles']['openai']['base_url'].rstrip('/')
     return {**config, 'has_api_key': bool(key_for_url(secret_path(), url))}
+
+
+@app.get('/api/project-rules')
+def get_project_rules():
+    with connect() as db:
+        return read_rules(db)
+
+
+@app.put('/api/project-rules')
+def save_project_rules(rules: BusinessRules):
+    with connect() as db:
+        write_rules(db, rules)
+    return rules
 
 
 @app.get('/api/settings')
@@ -723,57 +816,126 @@ def save_inspection_schedule(settings: ScheduleSettings):
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
         if settings.enabled:
-            log_path(settings.filename)
+            if settings.source_mode == 'fixed':
+                log_path(settings.filename)
             task_settings()
         now = time.time()
         configure_schedule(db, settings, read_schedule(db), now)
         return schedule_view(db, now)
 
 
+def has_unconfirmed_lines(path, state):
+    if state.get('pending') or not state.get('checkpoint'):
+        return True
+    saved = Checkpoint(**state['checkpoint'])
+    try:
+        with open_source(path) as source:
+            if changed(source, saved):
+                return True
+            length = source.seek(0, io.SEEK_END)
+            return complete_end(source, saved.offset, length, time.monotonic() + 1) > saved.offset
+    except (RuntimeError, OSError):
+        return True  # Let the normal inspection report read or source errors.
+
+
 def claim_due_inspection(now):
     with connect() as db:
         schedule = read_schedule(db)
-        if not schedule['enabled'] or schedule['next_run_at'] > now:
+        if not schedule['enabled'] or (schedule['next_run_at'] > now and schedule['pending_files'] == '[]'):
             return None
         db.execute('BEGIN IMMEDIATE')
         schedule = read_schedule(db)
-        if not schedule['enabled'] or schedule['next_run_at'] > now:
+        if not schedule['enabled']:
             return None
+        queued = json.loads(schedule['pending_files'])
+        active = {row['filename']: row for row in db.execute('SELECT * FROM inspection_checkpoints')}
+        next_run = schedule['next_run_at']
+        if not queued and next_run <= now:
+            fixed = schedule['source_mode'] == 'fixed'
+            if fixed and schedule['filename'] in active and active[schedule['filename']]['active_job']:
+                return None  # A manual inspection of the fixed file is still running.
+            try:
+                directory = log_dir()
+                names = discover_log_names(schedule, directory, now)
+                failure = '没有找到符合巡检规则的日志' if not names else None
+            except (HTTPException, OSError):
+                names, failure = [], '无法读取项目日志目录'
+            next_run = next_scheduled_run(schedule, now)
+            queued = [name for name in names if fixed or has_unconfirmed_lines(
+                directory / name, json.loads(active[name]['state']) if name in active else {})]
+            if failure:
+                job_id = uuid4().hex
+                label = schedule['filename'] if fixed else (schedule['pattern'] or '日期日志')
+                mark_scheduled_job(db, job_id, label, now, failure, stage='source')
 
-        filename = schedule['filename']
-        occupied = db.execute('SELECT 1 FROM inspection_checkpoints WHERE filename=? AND active_job IS NOT NULL',
-                              (filename,)).fetchone()
-        if occupied:
-            return None
-
-        job_id = uuid4().hex
-        error, work = None, None
-        try:
-            path = log_path(filename)
-            config = {**task_settings(), 'mode': 'auto'}
-        except HTTPException as exc:
-            error = exc.detail
-        except OSError:
-            error = '无法读取日志或模型配置，请检查文件权限'
-        else:
-            if not reserve_inspection(db, filename, job_id):
-                return None
-            work = job_id, path, config
-
-        # Consuming the due time and creating the job are atomic. Any missed days coalesce into one run.
-        insert_job(db, job_id, filename, trigger='scheduled')
-        if error:
-            db.execute("UPDATE analyses SET status='failed', elapsed=0, error=? WHERE id=?", (error, job_id))
-        db.execute('''UPDATE inspection_schedule SET next_run_at=?, last_started_at=?, last_filename=?,
-                      last_job_id=? WHERE id=1''',
-                   (next_daily_run(schedule['run_time'], now), now, filename, job_id))
+        work = None
+        for name in queued.copy():
+            if name in active and active[name]['active_job']:
+                continue
+            job_id = uuid4().hex
+            try:
+                path = log_path(name)
+            except (HTTPException, OSError) as exc:
+                error = exc.detail if isinstance(exc, HTTPException) else '无法读取日志或模型配置，请检查权限'
+                mark_scheduled_job(db, job_id, name, now, error, stage='source')
+                queued.remove(name)
+                continue
+            try:
+                config = {**task_settings(), 'mode': 'auto'}
+            except (HTTPException, OSError) as exc:
+                error = exc.detail if isinstance(exc, HTTPException) else '无法读取模型配置，请检查权限'
+                mark_scheduled_job(db, job_id, name, now, error, stage='config')
+                queued.remove(name)
+                continue
+            if reserve_inspection(db, name, job_id):
+                mark_scheduled_job(db, job_id, name, now)
+                queued.remove(name)
+                work = job_id, path, config
+                break
+        db.execute('UPDATE inspection_schedule SET next_run_at=?, pending_files=? WHERE id=1',
+                   (next_run, json.dumps(queued, ensure_ascii=False),))
         return work
 
 
+def mark_scheduled_job(db, job_id, filename, now, error=None, *, stage=None):
+    insert_job(db, job_id, filename, trigger='scheduled')
+    if error:
+        db.execute("UPDATE analyses SET status='failed', elapsed=0, error=?, result=? WHERE id=?",
+                   (error, json.dumps({'failure_stage': stage}), job_id))
+        alerts.inspection_outcome(db, job_id, filename, 'failed', now, stage=stage, error=error)
+    db.execute('''UPDATE inspection_schedule SET last_started_at=?, last_filename=?, last_job_id=?
+                  WHERE id=1''', (now, filename, job_id))
+
+
+def catch_up_after_retry(job_id, path, config):
+    with connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        job = db.execute('SELECT status, result FROM analyses WHERE id=?', (job_id,)).fetchone()
+        if not job or job['status'] != 'completed' or not json.loads(job['result'])['inspection']['retry']:
+            return
+        previous = db.execute('SELECT state, active_job FROM inspection_checkpoints WHERE filename=?',
+                              (path.name,)).fetchone()
+        schedule = read_schedule(db)
+        if not schedule['enabled'] or not previous or previous['active_job']:
+            return
+        try:
+            selected = discover_log_names(schedule, path.parent, time.time())
+        except OSError:
+            return
+        if path.name not in selected or not has_unconfirmed_lines(path, json.loads(previous['state'])):
+            return
+        followup = uuid4().hex
+        if not reserve_inspection(db, path.name, followup):
+            return
+        mark_scheduled_job(db, followup, path.name, time.time())
+    inspect_file(followup, path, config)
+
+
 def run_due_inspection():
-    work = claim_due_inspection(time.time())
-    if work:
+    now = time.time()
+    while work := claim_due_inspection(now):
         inspect_file(*work)
+        catch_up_after_retry(*work)
 
 
 async def schedule_loop(stop, action):
@@ -810,7 +972,8 @@ def run_due_backup():
 
 
 def run_due_alerts():
-    alerts.run(connect, data_dir() / 'feishu_webhook.json', time.time())
+    owner = projects.lookup(DB_PATH, projects.current.get())['owner']
+    alerts.run(connect, data_dir() / 'feishu_webhook.json', time.time(), owner=owner)
 
 
 @app.get('/api/daily-backups')
@@ -921,10 +1084,11 @@ def delete_analyses(request: DeleteAnalysesRequest):
         # still carry the original link, including links in daily digests.
         archived = db.execute(f'''UPDATE analyses SET archived=1 WHERE id IN ({placeholders}) AND (
             id IN (SELECT analysis_id FROM alert_inputs)
+            OR id IN (SELECT analysis_id FROM inspection_alert_inputs)
             OR id IN (SELECT analysis_id FROM alert_cases)
             OR id IN (SELECT analysis_id FROM feishu_deliveries WHERE status IN ('sent', 'partial', 'unknown'))
             OR EXISTS (SELECT 1 FROM alert_deliveries
-                       WHERE status <> 'cancelled' AND instr(text, '?analysis=' || analyses.id || '&finding=') > 0)
+                       WHERE status <> 'cancelled' AND instr(text, '?analysis=' || analyses.id) > 0)
             )''', ids).rowcount
         deleted = db.execute(f'DELETE FROM analyses WHERE archived=0 AND id IN ({placeholders})', ids).rowcount
     return {'deleted': deleted, 'archived': archived}
@@ -1034,7 +1198,8 @@ def prepare_feishu_preview(job_id, request):
         raise HTTPException(409, '该结果已归档，可从原链接查看')
     settings = feishu_settings_operation(feishu_profiles.eligible_profile, request.profile_id)
     try:
-        messages = alerts.manual_messages(row, settings['project'], request.redact, data_dir() / 'evidence')
+        owner = projects.lookup(DB_PATH, projects.current.get())['owner']
+        messages = alerts.manual_messages(row, settings['project'], request.redact, data_dir() / 'evidence', owner=owner)
         return settings, feishu.preview(job_id, settings, request.redact, messages)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None

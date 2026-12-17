@@ -91,8 +91,9 @@ class SourceReviewTests(unittest.TestCase):
             if recognition:
                 return json.dumps({'findings': recognition(rows)})
             return json.dumps({'findings': [
-                {'refs': [ref], 'summary': '同步报错', 'kind': '明确错误', 'severity': '一般'}
-                for ref, text in rows if '首次同步失败' in text
+                {'refs': [ref], 'summary': '最终失败' if '最终失败' in text else '同步报错',
+                 'kind': '明确错误', 'severity': '一般'}
+                for ref, text in rows if '首次同步失败' in text or '最终失败' in text
             ]})
 
         job = main.new_job(self.sandbox.log.name, incremental=incremental)
@@ -132,10 +133,13 @@ class SourceReviewTests(unittest.TestCase):
         for mode in ('raw', 'summary'):
             with self.subTest(mode=mode):
                 output = self.run_analysis(records, mode)['result']['agents']
-                issue, = output['recognition']['findings']
+                issue, final = output['recognition']['findings']
+                self.assertEqual(final['lines'], [4])
+                self.assertEqual(final['kind'], '明确错误')
+                self.assertEqual(final['review_status'], '最终失败')
                 self.assertEqual(issue['review_status'], '最终失败')
                 self.assertEqual(issue['review_lines'], [4])
-                self.assertEqual(output['recognition']['review']['final_failed'], 1)
+                self.assertEqual(output['recognition']['review']['final_failed'], 2)
 
     def test_other_batch_or_stage_and_the_next_execution_cannot_prove_recovery(self):
         records = [log(0, '批次 east 开始同步'), log(1, '批次 east 首次同步失败', 'ERROR'),

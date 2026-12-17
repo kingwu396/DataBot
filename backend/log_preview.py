@@ -12,7 +12,7 @@ from itertools import chain
 from pathlib import Path
 
 from analysis_cancel import check_cancelled
-from evidence import ERROR_LEVELS, LEVEL
+from evidence import ERROR_LEVELS, LEVEL, SIMPLE_BYTES
 from log_quality import COUNT_LABELS, PricingContext, balance_fact, check_quantities, count_fact, task_key, task_position
 
 TIMESTAMP = re.compile(rb'^\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[,.]\d+)?')
@@ -184,10 +184,10 @@ def records(source):
         if line_number % 4096 == 0:
             check_cancelled()
         next_stamp = TIMESTAMP.match(line)
-        if next_stamp:
+        if next_stamp or SIMPLE_BYTES.match(line):
             if buffer:
                 yield start_line, start_byte, end_byte, stamp, buffer
-            start_line, start_byte, stamp = line_number, end_byte, next_stamp.group()
+            start_line, start_byte, stamp = line_number, end_byte, next_stamp.group() if next_stamp else None
             buffer = bytearray()
         buffer.extend(line)
         end_byte += len(line)
@@ -201,7 +201,7 @@ def as_text(value):
 
 def prepare_record(stamp, raw, window_minutes, identifiers=None):
     body = bytes(raw[len(stamp):]).strip(b' \t\r\n') if stamp else bytes(raw).rstrip(b'\r\n')
-    level = LEVEL.search(as_text(body[:400])) if stamp else None
+    level = LEVEL.search(as_text(body[:400]).partition('\n')[0])
     level = level[1].upper() if level else 'UNKNOWN'
     if stamp:
         minute = int(stamp[14:16])
@@ -268,7 +268,7 @@ class RawCounts:
             fact = count_fact(text)
             if fact:
                 raw = text.encode()
-                key, _, _ = prepare_record(TIMESTAMP.match(raw).group(), raw, 10)
+                key, _, _ = prepare_record(stamp.group() if (stamp := TIMESTAMP.match(raw)) else None, raw, 10)
                 group, stats = self.groups.setdefault((key, task_key(text)), (row['line'], {}))
                 add_count(stats, *fact, row['line'])
                 self.by_line[row['line']] = (group, stats)

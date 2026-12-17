@@ -30,6 +30,7 @@ import {
   CircleAlert,
   LoaderCircle,
   SlidersHorizontal,
+  ListChecks,
 } from '@lucide/vue'
 import InspectionSchedule from './InspectionSchedule.vue'
 import DailyBackups from './DailyBackups.vue'
@@ -44,6 +45,7 @@ import { activeStatuses, statusLabels, size } from './tasks'
 import LogActivity from './LogActivity.vue'
 import ThemeSwitch from './ThemeSwitch.vue'
 import ProjectManager from './ProjectManager.vue'
+import ProjectRules from './ProjectRules.vue'
 import { projectId, projectUrl, switchProject } from './project'
 const nav = [
   { id: 'overview', name: '运行总览', icon: LayoutDashboard },
@@ -67,6 +69,7 @@ const nav = [
   },
   { id: 'model', name: '模型配置', icon: Cpu },
   { id: 'feishu-settings', name: '飞书机器人', icon: Send },
+  { id: 'project-rules', name: '业务规则', icon: ListChecks },
 ]
 const groups = [
   { label: '工作空间', items: nav.slice(0, 2) },
@@ -83,13 +86,20 @@ const plan = ref(),
   alerts = ref(),
   backup = ref()
 const pending = computed(() => alerts.value?.cases.filter((c) => c.recovered_at === null).length)
+const scheduleSummary = computed(() => {
+  const current = plan.value
+  if (!current?.enabled) return '按计划检查新增日志'
+  if (current.frequency === 'interval') return `每 ${current.interval_minutes} 分钟`
+  if (current.frequency === 'times') return `每天 ${current.run_times.length} 次`
+  return `每天 ${current.run_time}`
+})
 const services = computed(() => [
   {
     id: 'schedule',
     label: '定时巡检',
     icon: CalendarClock,
     state: plan.value,
-    note: plan.value?.enabled ? '每天 ' + plan.value.run_time : '按计划检查新增日志',
+    note: scheduleSummary.value,
   },
   {
     id: 'alerts',
@@ -734,6 +744,7 @@ onUnmounted(() => {
           :request="api"
           @saved="version++"
         />
+        <ProjectRules v-show="page === 'project-rules'" :request="api" :read-only="project?.archived" />
         <AutoAlerts
           v-show="page === 'alerts'"
           :request="api"

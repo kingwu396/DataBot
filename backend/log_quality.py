@@ -4,7 +4,7 @@ import re
 from decimal import Decimal
 from hashlib import sha256
 
-from evidence import ERROR_HEADER, resolve_finding
+from evidence import resolve_finding
 
 COUNT_PATTERNS = (
     ('result_rows', re.compile(r'计算完成[，,]\s*共([0-9]{1,9})\s*条结果')),
@@ -165,21 +165,13 @@ RETRYING = re.compile(r'(?:准备|正在|等待|计划|开始|将要)\s*(?:.{0,8
 FINAL_FAILURE = re.compile(r'最终失败|重试(?:次数|机会)?(?:已)?(?:用尽|耗尽)|'
                            r'所有重试(?:均)?失败|失败[，, ]*(?:并|后)?(?:已)?(?:终止|放弃|不再重试)|以失败结束')
 RETRY_SUCCESS = re.compile(
-    r'^(?:任务|本批|本轮)?\s*(?:第\s*\d+\s*次\s*)?(?:重试成功|重试后(?:已)?完成)(?=$|[\s，,。:：])'
+    r'^(?:任务|本批|本轮)?\s*(?:' + TASK_OPERATIONS.pattern + r')?\s*'
+    r'(?:第\s*\d+\s*次\s*)?(?:重试成功|重试后(?:已)?完成)(?=$|[\s，,。:：])'
 )
 DONE = re.compile(r'^(?:任务|本批|本轮|数据)?\s*(?:已完成(?:同步|校验|训练|预测|导出|上传|计算|处理)?|'
                   r'(?:同步|校验|训练|预测|导出|上传|计算|处理)(?:已完成|成功|正常结束)|'
                   r'正常结束|执行成功)(?=$|[\s，,。:：])')
-TASK_FAILURE = re.compile(r'失败|出错|异常中止|异常终止|\bfailed\b', re.I)
 WRITE_COUNT = re.compile(r'^(?:已)?写[出入]\s*\d+\s*(?:条|行|个)')
-
-
-def task_fault_key(sample):
-    """Select a logged task error for model follow-up, with exact-repeat deduplication."""
-    header = sample.partition('\n')[0]
-    match = ERROR_HEADER.search(header)
-    if match and TASK_ID.search(match[3]) and TASK_FAILURE.search(match[3]) and not FINAL_FAILURE.search(match[3]):
-        return match.groups()
 
 
 def task_position(task, line, sample):
